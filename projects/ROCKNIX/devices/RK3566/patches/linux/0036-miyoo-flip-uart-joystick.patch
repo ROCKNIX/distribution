@@ -1,0 +1,387 @@
+diff --git a/Documentation/devicetree/bindings/input/miyoo,joystick.yaml b/Documentation/devicetree/bindings/input/miyoo,joystick.yaml
+new file mode 100644
+index 000000000000..bd56b12b3219
+--- /dev/null
++++ b/Documentation/devicetree/bindings/input/miyoo,joystick.yaml
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/input/miyoo,joystick.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Miyoo serial joystick
++
++maintainers:
++  - ROCKNIX <163176886+ROCKNIX@users.noreply.github.com>
++
++description: >
++  Miyoo joystick connected to a UART. The device is a child of the serial
++  controller and uses the six-byte Miyoo stick protocol. The UART must use
++  8 data bits, no parity, one stop bit, and no flow control.
++
++allOf:
++  - $ref: /schemas/serial/serial-peripheral-props.yaml#
++
++properties:
++  compatible:
++    const: miyoo,joystick
++
++required:
++  - compatible
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    serial {
++        joystick {
++            compatible = "miyoo,joystick";
++            current-speed = <9600>;
++        };
++    };
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index 7755e5b454d2..2af192156bc7 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -166,6 +166,16 @@ config JOYSTICK_MAGELLAN
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called magellan.
+ 
++config JOYSTICK_MIYOO
++	tristate "Miyoo serial joystick"
++	depends on SERIAL_DEV_BUS
++	help
++	  Say Y here if you have a Miyoo joystick connected to a UART.
++	  The joystick is described as a child of the UART in the device tree.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called miyoo-joystick.
++
+ config JOYSTICK_SPACEORB
+ 	tristate "SpaceTec SpaceOrb/Avenger 6dof controllers"
+ 	select SERIO
+diff --git a/drivers/input/joystick/Makefile b/drivers/input/joystick/Makefile
+index 9976f596a920..0d7d6423666b 100644
+--- a/drivers/input/joystick/Makefile
++++ b/drivers/input/joystick/Makefile
+@@ -23,6 +23,7 @@ obj-$(CONFIG_JOYSTICK_IFORCE)		+= iforce/
+ obj-$(CONFIG_JOYSTICK_INTERACT)		+= interact.o
+ obj-$(CONFIG_JOYSTICK_JOYDUMP)		+= joydump.o
+ obj-$(CONFIG_JOYSTICK_MAGELLAN)		+= magellan.o
++obj-$(CONFIG_JOYSTICK_MIYOO)		+= miyoo-joystick.o
+ obj-$(CONFIG_JOYSTICK_MAPLE)		+= maplecontrol.o
+ obj-$(CONFIG_JOYSTICK_N64)		+= n64joy.o
+ obj-$(CONFIG_JOYSTICK_PSXPAD_SPI)	+= psxpad-spi.o
+diff --git a/drivers/input/joystick/miyoo-joystick.c b/drivers/input/joystick/miyoo-joystick.c
+new file mode 100644
+index 000000000000..10089f2f6eed
+--- /dev/null
++++ b/drivers/input/joystick/miyoo-joystick.c
+@@ -0,0 +1,306 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Miyoo serial joystick driver
++ *
++ * The joystick MCU sends six-byte frames containing the two analog sticks:
++ *
++ *   FF YL XL YR XR FE
++ *
++ * The frames are read through the serial device bus.  The UART is selected by
++ * placing this device below the desired UART in the device tree.
++ */
++
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/input.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/serdev.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#define MIYOO_FRAME_SIZE		6
++#define MIYOO_MAGIC_START		0xff
++#define MIYOO_MAGIC_END			0xfe
++
++#define MIYOO_RAW_MIN			85
++#define MIYOO_RAW_MAX			200
++#define MIYOO_RAW_CENTER		130
++
++#define MIYOO_AXIS_MIN			(-32760)
++#define MIYOO_AXIS_MAX			32760
++#define MIYOO_AXIS_FUZZ			16
++#define MIYOO_AXIS_FLAT			16
++
++#define MIYOO_CALIBRATION_FRAMES	50
++#define MIYOO_DEADZONE			(MIYOO_AXIS_MAX / 10)
++#define MIYOO_DEFAULT_BAUDRATE		9600
++
++struct miyoo_axis_cal {
++	int min;
++	int max;
++	int zero;
++};
++
++struct miyoo_stick_cal {
++	struct miyoo_axis_cal x;
++	struct miyoo_axis_cal y;
++};
++
++struct miyoo_joystick {
++	struct serdev_device *serdev;
++	struct input_dev *input;
++	char phys[32];
++
++	u8 frame[MIYOO_FRAME_SIZE];
++	unsigned int frame_len;
++
++	bool calibrated;
++	unsigned int calibration_frames;
++	u32 cal_yl;
++	u32 cal_xl;
++	u32 cal_yr;
++	u32 cal_xr;
++
++	struct miyoo_stick_cal left;
++	struct miyoo_stick_cal right;
++};
++
++static void miyoo_init_axis_cal(struct miyoo_axis_cal *cal)
++{
++	cal->min = MIYOO_RAW_MIN;
++	cal->max = MIYOO_RAW_MAX;
++	cal->zero = MIYOO_RAW_CENTER;
++}
++
++static int miyoo_calibrate_axis(const struct miyoo_axis_cal *cal, int raw)
++{
++	int range;
++	int value;
++
++	if (raw > cal->zero) {
++		range = cal->max - cal->zero;
++		if (range <= 0)
++			return 0;
++
++		value = (raw - cal->zero) * MIYOO_AXIS_MAX / range;
++	} else if (raw < cal->zero) {
++		range = cal->zero - cal->min;
++		if (range <= 0)
++			return 0;
++
++		value = -((cal->zero - raw) * MIYOO_AXIS_MAX / range);
++	} else {
++		return 0;
++	}
++
++	return clamp(value, MIYOO_AXIS_MIN, MIYOO_AXIS_MAX);
++}
++
++static void miyoo_apply_deadzone(int *x, int *y)
++{
++	s64 deadzone = MIYOO_DEADZONE;
++	s64 magnitude = (s64)*x * (s64)*x + (s64)*y * (s64)*y;
++
++	if (magnitude <= deadzone * deadzone) {
++		*x = 0;
++		*y = 0;
++	}
++}
++
++static void miyoo_calibrate_frame(struct miyoo_joystick *joy,
++				  const u8 *frame)
++{
++	int yl, xl, yr, xr;
++
++	joy->cal_yl += frame[1];
++	joy->cal_xl += frame[2];
++	joy->cal_yr += frame[3];
++	joy->cal_xr += frame[4];
++	joy->calibration_frames++;
++
++	if (joy->calibration_frames < MIYOO_CALIBRATION_FRAMES)
++		return;
++
++	yl = joy->cal_yl / MIYOO_CALIBRATION_FRAMES;
++	xl = joy->cal_xl / MIYOO_CALIBRATION_FRAMES;
++	yr = joy->cal_yr / MIYOO_CALIBRATION_FRAMES;
++	xr = joy->cal_xr / MIYOO_CALIBRATION_FRAMES;
++
++	joy->left.y.zero = yl;
++	joy->left.x.zero = xl;
++	joy->right.y.zero = yr;
++	joy->right.x.zero = xr;
++	joy->calibrated = true;
++
++	dev_info(&joy->serdev->dev,
++		 "calibrated centers: XL=%d YL=%d XR=%d YR=%d\n",
++		 joy->left.x.zero, joy->left.y.zero,
++		 joy->right.x.zero, joy->right.y.zero);
++}
++
++static void miyoo_report_frame(struct miyoo_joystick *joy, const u8 *frame)
++{
++	int lx, ly, rx, ry;
++
++	if (!joy->calibrated) {
++		miyoo_calibrate_frame(joy, frame);
++		return;
++	}
++
++	lx = miyoo_calibrate_axis(&joy->left.x, frame[2]);
++	ly = miyoo_calibrate_axis(&joy->left.y, frame[1]);
++	rx = miyoo_calibrate_axis(&joy->right.x, frame[4]);
++	ry = miyoo_calibrate_axis(&joy->right.y, frame[3]);
++
++	miyoo_apply_deadzone(&lx, &ly);
++	miyoo_apply_deadzone(&rx, &ry);
++
++	input_report_abs(joy->input, ABS_X, lx);
++	input_report_abs(joy->input, ABS_Y, ly);
++	input_report_abs(joy->input, ABS_RX, rx);
++	input_report_abs(joy->input, ABS_RY, ry);
++	input_sync(joy->input);
++}
++
++/* Preserve a possible new frame start after a malformed frame. */
++static void miyoo_resync(struct miyoo_joystick *joy)
++{
++	unsigned int i, len;
++
++	for (i = 1; i < MIYOO_FRAME_SIZE; i++) {
++		if (joy->frame[i] != MIYOO_MAGIC_START)
++			continue;
++
++		len = MIYOO_FRAME_SIZE - i;
++		memmove(joy->frame, joy->frame + i, len);
++		joy->frame_len = len;
++		return;
++	}
++
++	joy->frame_len = 0;
++}
++
++static size_t miyoo_receive_buf(struct serdev_device *serdev,
++				const u8 *buf, size_t count)
++{
++	struct miyoo_joystick *joy = serdev_device_get_drvdata(serdev);
++	size_t i;
++
++	if (!joy)
++		return 0;
++
++	for (i = 0; i < count; i++) {
++		if (!joy->frame_len && buf[i] != MIYOO_MAGIC_START)
++			continue;
++
++		joy->frame[joy->frame_len++] = buf[i];
++		if (joy->frame_len < MIYOO_FRAME_SIZE)
++			continue;
++
++		if (joy->frame[MIYOO_FRAME_SIZE - 1] == MIYOO_MAGIC_END) {
++			miyoo_report_frame(joy, joy->frame);
++			joy->frame_len = 0;
++		} else {
++			miyoo_resync(joy);
++		}
++	}
++
++	return count;
++}
++
++static const struct serdev_device_ops miyoo_serdev_ops = {
++	.receive_buf = miyoo_receive_buf,
++};
++
++static int miyoo_joystick_probe(struct serdev_device *serdev)
++{
++	struct device *dev = &serdev->dev;
++	struct miyoo_joystick *joy;
++	struct input_dev *input;
++	u32 baudrate = MIYOO_DEFAULT_BAUDRATE;
++	unsigned int actual_baudrate;
++	int ret;
++
++	joy = devm_kzalloc(dev, sizeof(*joy), GFP_KERNEL);
++	if (!joy)
++		return -ENOMEM;
++
++	joy->serdev = serdev;
++	serdev_device_set_drvdata(serdev, joy);
++
++	miyoo_init_axis_cal(&joy->left.x);
++	miyoo_init_axis_cal(&joy->left.y);
++	miyoo_init_axis_cal(&joy->right.x);
++	miyoo_init_axis_cal(&joy->right.y);
++
++	if (device_property_present(dev, "current-speed")) {
++		ret = device_property_read_u32(dev, "current-speed", &baudrate);
++		if (ret)
++			return dev_err_probe(dev, ret, "invalid current-speed\n");
++	}
++	if (!baudrate)
++		return dev_err_probe(dev, -EINVAL, "current-speed must be non-zero\n");
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	joy->input = input;
++	input->name = "Miyoo Joystick";
++	snprintf(joy->phys, sizeof(joy->phys), "%s/input0", dev_name(dev));
++	input->phys = joy->phys;
++	input->id.bustype = BUS_RS232;
++	input_set_drvdata(input, joy);
++
++	input_set_abs_params(input, ABS_X, MIYOO_AXIS_MIN, MIYOO_AXIS_MAX,
++			     MIYOO_AXIS_FUZZ, MIYOO_AXIS_FLAT);
++	input_set_abs_params(input, ABS_Y, MIYOO_AXIS_MIN, MIYOO_AXIS_MAX,
++			     MIYOO_AXIS_FUZZ, MIYOO_AXIS_FLAT);
++	input_set_abs_params(input, ABS_RX, MIYOO_AXIS_MIN, MIYOO_AXIS_MAX,
++			     MIYOO_AXIS_FUZZ, MIYOO_AXIS_FLAT);
++	input_set_abs_params(input, ABS_RY, MIYOO_AXIS_MIN, MIYOO_AXIS_MAX,
++			     MIYOO_AXIS_FUZZ, MIYOO_AXIS_FLAT);
++
++	serdev_device_set_client_ops(serdev, &miyoo_serdev_ops);
++
++	ret = devm_serdev_device_open(dev, serdev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to open serial port\n");
++
++	serdev_device_set_flow_control(serdev, false);
++	ret = serdev_device_set_parity(serdev, SERDEV_PARITY_NONE);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to select no parity\n");
++
++	actual_baudrate = serdev_device_set_baudrate(serdev, baudrate);
++	if (actual_baudrate != baudrate)
++		dev_warn(dev, "requested %u baud, serial port uses %u\n",
++			 baudrate, actual_baudrate);
++
++	ret = input_register_device(input);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register input device\n");
++
++	return 0;
++}
++
++static const struct of_device_id miyoo_joystick_of_match[] = {
++	{ .compatible = "miyoo,joystick" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, miyoo_joystick_of_match);
++
++static struct serdev_device_driver miyoo_joystick_driver = {
++	.probe = miyoo_joystick_probe,
++	.driver = {
++		.name = "miyoo-joystick",
++		.of_match_table = miyoo_joystick_of_match,
++	},
++};
++module_serdev_device_driver(miyoo_joystick_driver);
++
++MODULE_DESCRIPTION("Miyoo serial joystick driver");
++MODULE_LICENSE("GPL");
