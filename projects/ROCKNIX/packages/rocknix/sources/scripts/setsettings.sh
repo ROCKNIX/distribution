@@ -1079,6 +1079,23 @@ EOF
     fi
 }
 
+function set_azaharopts() {
+    log "Set up Azahar..."
+    if [ "${CORE}" = "azahar" ] && [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ]
+    then
+        local AZAHARDIR="${RETROARCH_PATH}/config/Azahar"
+        if [ ! -d "${AZAHARDIR}" ]
+        then
+            mkdir -p "${AZAHARDIR}"
+        fi
+
+        if ! grep -q "^citra_layout_option = " "${AZAHARDIR}/Azahar.opt" 2>/dev/null
+        then
+            echo 'citra_layout_option = "default"' >>"${AZAHARDIR}/Azahar.opt"
+        fi
+    fi
+}
+
 function set_atari() {
     log "Set up Atari (FIXME)..."
     if [ "${CORE}" = "atari800" ]
@@ -1346,6 +1363,7 @@ set_dreamcastopts &
 ### a single process when all forks complete.
 wait
 set_melondsdsopts
+set_azaharopts
 flush_settings
 
 cleanup
