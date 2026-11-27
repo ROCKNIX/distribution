@@ -51,24 +51,8 @@ makeinstall_target() {
   # Concat common pre-controls, controls and post-controls config file sections
   # to build qt-config.ini. The <(echo) command just inserts a newline between
   # concatenated files nicely.
-  case ${DEVICE} in
-    RK3588)
-      # RK3588 has per-device config for controls and some platform-specific fix-ups
-      for RK3588_DEVICE in "ACE" "CM5"; do
-        cat "${PKG_DIR}/config/common/qt-config/qt-config.ini.pre-controls" \
-          <(echo) "${PKG_DIR}/config/${DEVICE}/qt-config.ini.controls.${RK3588_DEVICE}" \
-          <(echo) "${PKG_DIR}/config/common/qt-config/qt-config.ini.post-controls" \
-          > "${INSTALL}/usr/config/azahar/qt-config_${RK3588_DEVICE}.ini"
-        
-        sed -i '/^async_presentation\\default=/c\async_presentation\\default=false' "${INSTALL}/usr/config/azahar/qt-config_${RK3588_DEVICE}.ini"
-        sed -i '/^async_presentation=/c\async_presentation=false' "${INSTALL}/usr/config/azahar/qt-config_${RK3588_DEVICE}.ini"
-      done      
-      ;;
-    *)
-      cat "${PKG_DIR}/config/common/qt-config/qt-config.ini.pre-controls" \
-        <(echo) "${PKG_DIR}/config/${DEVICE}/qt-config.ini.controls" \
-        <(echo) "${PKG_DIR}/config/common/qt-config/qt-config.ini.post-controls" \
-        > "${INSTALL}/usr/config/azahar/qt-config.ini"
-      ;;
-  esac
+  cat "${PKG_DIR}/config/common/qt-config/qt-config.ini.pre-controls" \
+    <(echo) "${PKG_DIR}/config/${DEVICE}/qt-config.ini.controls" \
+    <(echo) "${PKG_DIR}/config/common/qt-config/qt-config.ini.post-controls" \
+    > "${INSTALL}/usr/config/azahar/qt-config.ini"
 }

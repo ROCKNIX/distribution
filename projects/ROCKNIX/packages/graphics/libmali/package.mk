@@ -40,7 +40,7 @@ esac
 
 # new repo base from jeffycn mirror
 case "${DEVICE}" in
-  RK3326|RK3566|RK3576|RK3588|H700)
+  RK3326|RK3566|RK3576|H700)
     PKG_SITE="https://github.com/JeffyCN/mirrors"
     PKG_SHA256="54b8af924f582f7da7e120fbad4812a502cc7cc67f6d6ab061377cb403f3eb2d"
     PKG_VERSION="4233031d818e97a19e8a9cdbbd5c15795ededd93"
@@ -51,6 +51,18 @@ case "${DEVICE}" in
     PLATFORM=""
     ZIPDIRNAME="mirrors"
     PKG_PATCH_DIRS+=" next"
+    OPTS=" -Dwrappers=true "
+  ;;
+  RK3588)
+    PKG_SITE="https://github.com/ginkage/libmali-rockchip"
+    PKG_SHA256="1510b1fcd38726bbdc1058a8a6a126e90482220ffba4c9af4afb8745474d6167"
+    PKG_VERSION="6c5fda905bd5bfc3d0e6f12c0e1f35de48342d3d"
+    # zip format makes extract very fast (<1s). tgz takes 20 seconds to scan the whole file
+    PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.zip"
+    PKG_DEPENDS_TARGET+=" mesa vulkan-tools vulkan-headers vulkan-wsi-layer"
+    DRIVER_VERSION="g29p1"
+    PLATFORM=""
+    ZIPDIRNAME="libmali"
     OPTS=" -Dwrappers=true "
   ;;
   *)

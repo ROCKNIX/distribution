@@ -19,13 +19,6 @@ PKG_PATCH_DIRS="${LINUX} mainline ${DEVICE} default"
 [[ "${DEVICE}" == RK* ]] && PKG_PATCH_DIRS+=" mainline-rockchip"
 
 case ${DEVICE} in
-  RK3588)
-    PKG_VERSION="b8e62bed74766b6c8c423a767b35495e78b64caf"
-    PKG_SHA256="0e0fe5a2f108d525a044e190c3f23a4603cdbf8d54bc1cc488d6ee04b9fc5b3a"
-    PKG_URL="https://github.com/armbian/linux-rockchip/archive/${PKG_VERSION}.tar.gz"
-    PKG_GIT_CLONE_BRANCH="rk-6.1-rkr3"
-    PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
-    ;;
   H700|SM6115|SM8550|RK3566|RK3576)
     PKG_VERSION="7.3.5"
     PKG_SHA256="8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990"
@@ -37,6 +30,12 @@ case ${DEVICE} in
     PKG_SHA256="4aad6316584820fd274c8da912f0d14bee732e2bfc49553da97ef2820637182f"
     PKG_URL="https://github.com/OpenHandheldCollective/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
+    ;;
+  RK3588)
+    PKG_VERSION="7.3.9"
+    PKG_SHA256="0b4e36affa68dcfe85fee4575e1760060fbf5d47b1794d63f9509c1a5dcc34ae"
+    PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
+    PKG_PATCH_DIRS="${LINUX} ${DEVICE} 7.2.6 mainline-rockchip default"
     ;;
   S922X)
     PKG_VERSION="7.3.11"
@@ -378,8 +377,6 @@ make_target() {
           PERF_BUILD_ARGS="ARCH=${TARGET_ARCH}"
           ;;
       esac
-
-      [[ "${DEVICE}" != "RK3588" ]] && export BUILD_BPF_SKEL=0
 
       WERROR=0 \
       NO_LIBPERL=1 \
