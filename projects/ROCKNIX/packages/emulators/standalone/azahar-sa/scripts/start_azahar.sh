@@ -57,6 +57,7 @@ fi
 GAME=$(echo "${1}"| sed "s#^/.*/##")
 PLATFORM=$(echo "${2}"| sed "s#^/.*/##")
 CPU=$(get_setting cpu_speed "${PLATFORM}" "${GAME}")
+FAST_INTERPRETER=$(get_setting fast_interpreter "${PLATFORM}" "${GAME}")
 EMOUSE=$(get_setting emulate_mouse "${PLATFORM}" "${GAME}")
 RENDERER=$(get_setting graphics_backend "${PLATFORM}" "${GAME}")
 RES=$(get_setting resolution_scale "${PLATFORM}" "${GAME}")
@@ -67,6 +68,7 @@ CSHADERS=$(get_setting cache_shaders "${PLATFORM}" "${GAME}")
 HSHADERS=$(get_setting hardware_shaders "${PLATFORM}" "${GAME}")
 ACCURATE_HW_SHADERS=$(get_setting accurate_hardware_shaders "${PLATFORM}" "${GAME}")
 ASYNC_SHADER_COMPILATION=$(get_setting async_shader_compilation "${PLATFORM}" "${GAME}")
+ANTIALIASING=$(get_setting antialiasing "${PLATFORM}" "${GAME}")
 DISABLE_RIGHT_EYE_RENDER=$(get_setting disable_right_eye_render "${PLATFORM}" "${GAME}")
 SIMULATE_3DS_GPU_TIMINGS=$(get_setting simulate_3ds_gpu_timings "${PLATFORM}" "${GAME}")
 SIMULATE_HEADPHONES_PLUGGED=$(get_setting simulate_headphones_plugged "${PLATFORM}" "${GAME}")
@@ -88,6 +90,16 @@ case "${CPU}" in
   5) sed -i '/^cpu_clock_percentage=/c\cpu_clock_percentage=50' ${CONF_FILE};;
   *) sed -i '/^cpu_clock_percentage=/c\cpu_clock_percentage=100' ${CONF_FILE};;
 esac
+
+# Fast interpreter - default to true
+sed -i '/^use_fastinterp\\default=/c\use_fastinterp\\default=false' ${CONF_FILE}
+echo "FAST_INTERPRETER=${FAST_INTERPRETER}"
+
+case "${FAST_INTERPRETER}" in
+  0) sed -i '/^use_fastinterp=/c\use_fastinterp=false' ${CONF_FILE};;
+  *) sed -i '/^use_fastinterp=/c\use_fastinterp=true' ${CONF_FILE};;
+esac
+
 
 # Resolution Scale - default to Native 3DS
 sed -i '/^resolution_factor\\default=/c\resolution_factor\\default=false' ${CONF_FILE}
@@ -236,6 +248,14 @@ sed -i '/^simulate_3ds_gpu_timings\\default=/c\simulate_3ds_gpu_timings\\default
 case "${SIMULATE_3DS_GPU_TIMINGS}" in
   1) sed -i '/^simulate_3ds_gpu_timings=/c\simulate_3ds_gpu_timings=true' ${CONF_FILE};;
   *) sed -i '/^simulate_3ds_gpu_timings=/c\simulate_3ds_gpu_timings=false' ${CONF_FILE};;
+esac
+
+# Antialiasing - default to off
+sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
+
+case "${ANTIALIASING}" in
+  1|2|3) sed -i "/^antialiasing=/c\antialiasing=${ANTIALIASING}" ${CONF_FILE};;
+  *) sed -i '/^antialiasing=/c\antialiasing=0' ${CONF_FILE};;
 esac
 
 # Simulate Headphones Plugged - default to false
