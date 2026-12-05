@@ -18,7 +18,7 @@ get_graphicdrivers
 
 pre_configure_target() {
 export TARGET_CFLAGS="${TARGET_CFLAGS} -Wno-error=incompatible-pointer-types"
-  if [ "${ARCH}" = "aarch64" ] && [[ "${ADDITIONAL_PACKAGES}" =~ libmali ]]; then
+  if [ "${ARCH}" = "aarch64" ] && [[ "${ADDITIONAL_PACKAGES}" =~ libmali ]] && [ "${WINDOWMANAGER}" = "kwin-env" ]; then
     export TARGET_LDFLAGS="${TARGET_LDFLAGS} -Wl,-rpath,/usr/lib/xwayland"
   fi
 }
@@ -72,7 +72,7 @@ fi
 post_makeinstall_target() {
   rm -rf ${INSTALL}/var/cache/xkb
 
-  if [ "${ARCH}" = "aarch64" ] && [[ "${ADDITIONAL_PACKAGES}" =~ libmali ]]; then
+  if [ "${ARCH}" = "aarch64" ] && [[ "${ADDITIONAL_PACKAGES}" =~ libmali ]] && [ "${WINDOWMANAGER}" = "kwin-env" ]; then
     mkdir -p ${INSTALL}/usr/lib/xwayland
     cp -L $(get_install_dir libglvnd)/usr/lib/libGL.so.1 ${INSTALL}/usr/lib/xwayland
   fi
