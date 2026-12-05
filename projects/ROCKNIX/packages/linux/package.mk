@@ -33,10 +33,10 @@ case ${DEVICE} in
     PKG_PATCH_DIRS+=" 7.3"
     ;;
   S922X)
-    PKG_VERSION="7.3.4"
-    PKG_SHA256="b11b6df8295e8e991ff040b71aaa4994a8b55caa23b6b092907f195b5840fd1f"
+    PKG_VERSION="7.3.7"
+    PKG_SHA256="c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
     PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
-    PKG_PATCH_DIRS+=" 7.2.6"
+    PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
     ;;
   AMD64|H700|SM4450|SM6450|SM8250|SM8650|SM8750)
     PKG_VERSION="7.2"
