@@ -19,25 +19,17 @@ PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
 [[ "${DEVICE}" == RK* ]] && PKG_PATCH_DIRS+=" mainline-rockchip"
 
 case ${DEVICE} in
-  RK3588)
-    PKG_VERSION="b8e62bed74766b6c8c423a767b35495e78b64caf"
-    PKG_SHA256="0e0fe5a2f108d525a044e190c3f23a4603cdbf8d54bc1cc488d6ee04b9fc5b3a"
-    PKG_URL="https://github.com/armbian/linux-rockchip/archive/${PKG_VERSION}.tar.gz"
-    PKG_GIT_CLONE_BRANCH="rk-6.1-rkr3"
-    PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
-    ;;
   H700|SM6115|SM8550|RK3566|RK3576)
     PKG_VERSION="7.3.5"
     PKG_SHA256="8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990"
     PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
     PKG_PATCH_DIRS+=" 7.3"
     ;;
-  S922X)
+  S922X|RK3588)
     PKG_VERSION="7.3.9"
     PKG_SHA256="0b4e36affa68dcfe85fee4575e1760060fbf5d47b1794d63f9509c1a5dcc34ae"
     PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
-    # Note that the patch dir 7.3.7 is automatically added as it matches the
-    # version. When we move past 7.3.7, remember to add 7.3.7 to patch dirs.
+    PKG_PATCH_DIRS+=" 7.3.7"
     ;;
   AMD64|SM4450|SM6450|SM8250|SM8650|SM8750)
     PKG_VERSION="7.2"
