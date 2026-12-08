@@ -6,6 +6,9 @@ The WL818S is an MCU-based DP-to-MIPI bridge hardwired to the Retroid
 Pocket Duo Lite bottom panel. Stagger its supplies, apply the vendor
 reset pulse and hold off panel enable until the MCU has warmed up. It is
 an always connected fixed sink, so claim detect and HPD for the chain.
+
+[ROCKNIX: wait for the bridge HPD after the reset pulse and retry the
+ reset if it does not come up, as the vendor kernel does.]
 ---
 --- a/drivers/gpu/drm/bridge/Kconfig
 +++ b/drivers/gpu/drm/bridge/Kconfig
@@ -37,7 +40,7 @@ an always connected fixed sink, so claim detect and HPD for the chain.
  
 --- /dev/null
 +++ b/drivers/gpu/drm/bridge/wl818s.c
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,225 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * WL818S DP-to-MIPI bridge, as hardwired to the bottom panel of the
@@ -48,6 +51,7 @@ an always connected fixed sink, so claim detect and HPD for the chain.
 +
 +#include <linux/delay.h>
 +#include <linux/gpio/consumer.h>
++#include <linux/iopoll.h>
 +#include <linux/ktime.h>
 +#include <linux/mod_devicetable.h>
 +#include <linux/module.h>
@@ -61,6 +65,8 @@ an always connected fixed sink, so claim detect and HPD for the chain.
 +
 +/* The MCU ignores backlight commands this long after it is released */
 +#define WL818S_WARMUP_MS	600
++#define WL818S_HPD_TIMEOUT_MS	1000
++#define WL818S_RESET_TRIES	3
 +
 +/* Enabled one at a time, in this order, to keep the inrush down on battery */
 +static const struct regulator_bulk_data wl818s_supplies[] = {
@@ -75,6 +81,7 @@ an always connected fixed sink, so claim detect and HPD for the chain.
 +	struct drm_bridge *next_bridge;
 +	struct regulator_bulk_data *supplies;
 +	struct gpio_desc *reset_gpio;
++	struct gpio_desc *hpd_gpio;
 +	ktime_t ready_time;
 +	bool powered;
 +};
@@ -90,6 +97,28 @@ an always connected fixed sink, so claim detect and HPD for the chain.
 +	struct wl818s *ctx = bridge_to_wl818s(bridge);
 +
 +	return drm_bridge_attach(encoder, ctx->next_bridge, bridge, flags);
++}
++
++static void wl818s_reset(struct wl818s *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(20);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(20);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(50);
++}
++
++static int wl818s_wait_hpd(struct wl818s *ctx)
++{
++	int val;
++
++	if (!ctx->hpd_gpio)
++		return 0;
++
++	return read_poll_timeout(gpiod_get_value_cansleep, val, val > 0,
++				 10000, WL818S_HPD_TIMEOUT_MS * 1000, false,
++				 ctx->hpd_gpio);
 +}
 +
 +static void wl818s_atomic_pre_enable(struct drm_bridge *bridge,
@@ -110,13 +139,13 @@ an always connected fixed sink, so claim detect and HPD for the chain.
 +		usleep_range(5000, 6000);
 +	}
 +
-+	/* Reset pulse as on the vendor kernel */
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-+	msleep(20);
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-+	msleep(20);
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-+	msleep(50);
++	for (i = 0; i < WL818S_RESET_TRIES; i++) {
++		if (i)
++			dev_warn(bridge->dev->dev, "No HPD from bridge, resetting\n");
++		wl818s_reset(ctx);
++		if (!wl818s_wait_hpd(ctx))
++			break;
++	}
 +
 +	ctx->powered = true;
 +	ctx->ready_time = ktime_add_ms(ktime_get(), WL818S_WARMUP_MS);
@@ -196,6 +225,11 @@ an always connected fixed sink, so claim detect and HPD for the chain.
 +	if (IS_ERR(ctx->reset_gpio))
 +		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 +				     "Failed to get reset-gpios\n");
++
++	ctx->hpd_gpio = devm_gpiod_get_optional(dev, "hpd", GPIOD_IN);
++	if (IS_ERR(ctx->hpd_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->hpd_gpio),
++				     "Failed to get hpd-gpios\n");
 +
 +	ctx->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 +	if (IS_ERR(ctx->next_bridge))
