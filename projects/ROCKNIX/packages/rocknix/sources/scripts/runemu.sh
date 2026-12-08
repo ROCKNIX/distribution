@@ -300,9 +300,10 @@ case ${EMULATOR} in
     ${VERBOSE} && log $0 "Execute setsettings (${PLATFORM} ${ROMNAME} ${CORE} --controllers=${CONTROLLERCONFIG} --autosave=${AUTOSAVE} --snapshot=${SNAPSHOT})"
     (/usr/bin/setsettings.sh "${PLATFORM}" "${ROMNAME}" "${CORE}" --controllers="${CONTROLLERCONFIG}" --autosave="${AUTOSAVE}" --snapshot="${SNAPSHOT}" >${SET_SETTINGS_TMP})
 
+    LOWERDECK_ENABLED=$(get_setting "lowerdeck" "${PLATFORM}" "${ROMNAME##*/}")
     ### Enable RetroArch Network Control for this session on dual-screen devices
     ### so the bottom-screen UI can forward save-state / load-state / resume commands.
-    if [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ]; then
+    if [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ] && [ "${LOWERDECK_ENABLED}" != "0" ]; then
       echo 'network_cmd_enable = "true"' >> "${RETROARCH_APPEND_CONFIG}"
       echo 'network_cmd_port = "55355"'  >> "${RETROARCH_APPEND_CONFIG}"
       echo 'savestate_thumbnail_enable = "true"' >> "${RETROARCH_APPEND_CONFIG}"

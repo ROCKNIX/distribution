@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="emulationstation"
-PKG_VERSION="caf7f5e80c889724668dd54e9b3b0dc7fc6ff9c5"
-PKG_SHA256="c4feb9fda6a032d8877faeefdfec10d11475876ac9c8f124df1a25bcd7e86a04"
+PKG_VERSION="e9a9e54130b030c929656809c0ea42892d5b6661"
+PKG_SHA256="4a2cefa31178489cc6e3a85c7e435699a60e4c29812d6ff121e493de6cf86f74"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/ROCKNIX/emulationstation-next"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
