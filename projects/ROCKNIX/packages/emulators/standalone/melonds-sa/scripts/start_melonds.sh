@@ -203,13 +203,14 @@ case ${HW_DEVICE} in
         [[ $(/usr/bin/gpudriver) == "libmali" ]] && export QT_QPA_PLATFORM=wayland
     ;;
     SM6115)
-        # Only on the Duo Lite, which also needs its vblank/vsync to be 
-        # handled by melonDS so it doesn't hang in OpenGL render mode
-        [ "${QUIRK_DEVICE}" = "Retroid Pocket Duo Lite" ] && \
-            export QT_QPA_PLATFORM=wayland && \
-            export vblank_mode=1
+        [ "${QUIRK_DEVICE}" = "Retroid Pocket Duo Lite" ] && export QT_QPA_PLATFORM=wayland
     ;;
 esac
+
+# OpenGL renderers hang on wayland with a second window unless melonDS controls the swap interval
+if [[ "$GRENDERER" =~ ^[12]$ ]] && [ "${QT_QPA_PLATFORM}" = "wayland" ] && [ "$(melonds_ini Screen1Enabled)" = "1" ]; then
+    export vblank_mode=1
+fi
 
 @PANFROST@
 @HOTKEY@
