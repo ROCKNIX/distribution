@@ -4,6 +4,9 @@
 #
 # Powers internal panels (DSI, eDP) off/on when an external display
 # (DP, HDMI) is connected or removed.
+# On dual-screen devices the second screen stays on: the external display
+# replaces the main screen and the second screen keeps the bottom window
+# (e.g. the DS bottom screen) and its touchscreen.
 
 . /etc/profile
 
@@ -20,6 +23,47 @@ _get_all_internals() {
     output_connected | grep -E '^(DSI|eDP|LVDS)-'
 }
 
+_keep_second_screen() {
+    [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ] && [ -n "${DEVICE_SECOND_SCREEN}" ] &&
+        _get_all_internals | grep -qx "${DEVICE_SECOND_SCREEN}"
+}
+
+# SDL puts fullscreen windows on the first wl_output and a second window (DS
+# bottom screen) on the second one; KWin lists outputs in the order they were
+# enabled, so the second screen is always enabled last.
+_external_with_second_screen() {
+    local out args=()
+    while IFS= read -r out; do
+        args+=("output.${out}.disable")
+    done < <(_get_all_internals)
+    kscreen-doctor "${args[@]}" >/dev/null 2>&1
+    kscreen-doctor "output.${1}.priority.1" "output.${DEVICE_SECOND_SCREEN}.enable" \
+        "output.${DEVICE_SECOND_SCREEN}.priority.2" >/dev/null 2>&1
+    _second_screen_power_restore
+}
+
+# KWin turns the backlight on shortly after the panel is enabled again; then
+# restore the state kept by kwin-session's window watcher.
+_second_screen_power_restore() {
+    local bl=/sys/class/backlight/${DEVICE_SECOND_SCREEN_BACKLIGHT} i=0
+    [ -n "${DEVICE_SECOND_SCREEN_BACKLIGHT}" ] || return 0
+    while [ ${i} -lt 20 ] && [ "$(cat "${bl}/bl_power" 2>/dev/null)" != "0" ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    second_screen_power
+}
+
+_internal_with_second_screen() {
+    local out args=("output.${DEVICE_SECOND_SCREEN}.disable")
+    while IFS= read -r out; do
+        [ "${out}" = "${DEVICE_SECOND_SCREEN}" ] || args+=("output.${out}.enable" "output.${out}.priority.1")
+    done < <(_get_all_internals)
+    kscreen-doctor "${args[@]}" >/dev/null 2>&1
+    kscreen-doctor "output.${DEVICE_SECOND_SCREEN}.enable" "output.${DEVICE_SECOND_SCREEN}.priority.2" >/dev/null 2>&1
+    _second_screen_power_restore
+}
+
 _wp_audio_card() {
     wpctl status 2>/dev/null | awk -F'[.[:space:]]+' '
         /\[alsa\]/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }'
@@ -31,11 +75,20 @@ _wp_profile_index() {
         /Param:Profile:name/  { getline; gsub(/"/, "", $2); if ($2 == want) { print idx; exit } }'
 }
 
+# First profile whose full name matches a regex, e.g. "HiFi (DisplayPort, Mic, Speaker)"
+# on UCM cards that route DP audio as a device of the HiFi verb (SM8550).
+_wp_profile_match() {
+    pw-cli enum-params "$1" EnumProfile 2>/dev/null | awk -v re="$2" '
+        /Param:Profile:index/ { getline; idx = $2 }
+        /Param:Profile:name/  { getline; split($0, q, "\""); if (q[2] ~ re) { print idx; exit } }'
+}
+
 _switch_audio() {
     local card target i
     card=$(_wp_audio_card); [ -n "$card" ] || return 0
     if [ "$1" = "external" ]; then
         target=$(_wp_profile_index "$card" "HDMI")
+        [ -z "$target" ] && target=$(_wp_profile_match "$card" "HDMI|DisplayPort")
         if [ -z "$target" ]; then
             systemctl restart wireplumber 2>/dev/null || true
             for i in $(seq 1 20); do
@@ -61,9 +114,13 @@ _apply() {
     if [ "$state" = "external" ]; then
         local ext_out
         ext_out=$(_get_active_externals | head -1)
-        while IFS= read -r out; do
-            output_enable "$out" off
-        done < <(_get_all_internals)
+        if _keep_second_screen; then
+            _external_with_second_screen "$ext_out"
+        else
+            while IFS= read -r out; do
+                output_enable "$out" off
+            done < <(_get_all_internals)
+        fi
         if [ -n "$ext_out" ]; then
             kscreen-doctor "output.${ext_out}.mode.1920x1080@60" >/dev/null 2>&1 || true
         fi
@@ -73,9 +130,13 @@ _apply() {
     else
         # Only re-enable internal panels on actual disconnect, not first-boot
         if [ "$prev" != "init" ]; then
-            while IFS= read -r out; do
-                output_enable "$out" on
-            done < <(_get_all_internals)
+            if _keep_second_screen; then
+                _internal_with_second_screen
+            else
+                while IFS= read -r out; do
+                    output_enable "$out" on
+                done < <(_get_all_internals)
+            fi
             _switch_audio internal
         fi
     fi
