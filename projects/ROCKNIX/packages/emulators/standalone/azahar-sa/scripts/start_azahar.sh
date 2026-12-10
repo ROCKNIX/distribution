@@ -263,7 +263,7 @@ esac
 sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
 
 case "${ANTIALIASING}" in
-  1|2|3|4) sed -i '/^antialiasing=/c\antialiasing=${ANTIALIASING}' ${CONF_FILE};;
+  1|2|3|4) sed -i "/^antialiasing=/c\antialiasing=${ANTIALIASING}" ${CONF_FILE};;
   *) sed -i '/^antialiasing=/c\antialiasing=0' ${CONF_FILE};;
 esac
 
