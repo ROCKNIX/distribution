@@ -91,24 +91,20 @@ case "${CPU}" in
   *) sed -i '/^cpu_clock_percentage=/c\cpu_clock_percentage=100' ${CONF_FILE};;
 esac
 
-# CPU Backend - unset keeps the values from the ini template
+# CPU Backend - default to use_cpu_jit=true which takes precedence over use_fastinterp
+sed -i '/^use_cpu_jit\\default=/c\use_cpu_jit\\default=false' ${CONF_FILE}
+sed -i '/^use_fastinterp\\default=/c\use_fastinterp\\default=false' ${CONF_FILE}
+
 case "${CPU_BACKEND}" in
-  0)
-    sed -i '/^use_cpu_jit=/c\use_cpu_jit=true' ${CONF_FILE}
-    sed -i '/^use_cpu_jit\\default=/c\use_cpu_jit\\default=false' ${CONF_FILE}
-    ;;
   1)
     sed -i '/^use_cpu_jit=/c\use_cpu_jit=false' ${CONF_FILE}
-    sed -i '/^use_cpu_jit\\default=/c\use_cpu_jit\\default=false' ${CONF_FILE}
     sed -i '/^use_fastinterp=/c\use_fastinterp=true' ${CONF_FILE}
-    sed -i '/^use_fastinterp\\default=/c\use_fastinterp\\default=false' ${CONF_FILE}
     ;;
   2)
     sed -i '/^use_cpu_jit=/c\use_cpu_jit=false' ${CONF_FILE}
-    sed -i '/^use_cpu_jit\\default=/c\use_cpu_jit\\default=false' ${CONF_FILE}
     sed -i '/^use_fastinterp=/c\use_fastinterp=false' ${CONF_FILE}
-    sed -i '/^use_fastinterp\\default=/c\use_fastinterp\\default=false' ${CONF_FILE}
     ;;
+  *) sed -i '/^use_cpu_jit=/c\use_cpu_jit=true' ${CONF_FILE};;
 esac
 
 # Resolution Scale - default to Native 3DS
@@ -145,25 +141,22 @@ case "${CSHADERS}" in
   *) sed -i '/^use_disk_shader_cache=/c\use_disk_shader_cache=true' ${CONF_FILE};;
 esac
 
-# Hardware Shader - unset keeps the values from the ini template
+# Hardware Shader - default to on + accurate multiplication
+sed -i '/^use_hw_shader\\default=/c\use_hw_shader\\default=false' ${CONF_FILE}
+sed -i '/^shaders_accurate_mul\\default=/c\shaders_accurate_mul\\default=false' ${CONF_FILE}
+
 case "${HSHADERS}" in
   0)
-    sed -i '/^use_hw_shader\\default=/c\use_hw_shader\\default=false' ${CONF_FILE}
     sed -i '/^use_hw_shader=/c\use_hw_shader=true' ${CONF_FILE}
-    sed -i '/^shaders_accurate_mul\\default=/c\shaders_accurate_mul\\default=false' ${CONF_FILE}
     sed -i '/^shaders_accurate_mul=/c\shaders_accurate_mul=false' ${CONF_FILE}
-    ;;
-  1)
-    sed -i '/^use_hw_shader\\default=/c\use_hw_shader\\default=false' ${CONF_FILE}
-    sed -i '/^use_hw_shader=/c\use_hw_shader=true' ${CONF_FILE}
-    sed -i '/^shaders_accurate_mul\\default=/c\shaders_accurate_mul\\default=false' ${CONF_FILE}
-    sed -i '/^shaders_accurate_mul=/c\shaders_accurate_mul=true' ${CONF_FILE}
     ;;
   2)
-    sed -i '/^use_hw_shader\\default=/c\use_hw_shader\\default=false' ${CONF_FILE}
     sed -i '/^use_hw_shader=/c\use_hw_shader=false' ${CONF_FILE}
-    sed -i '/^shaders_accurate_mul\\default=/c\shaders_accurate_mul\\default=false' ${CONF_FILE}
     sed -i '/^shaders_accurate_mul=/c\shaders_accurate_mul=false' ${CONF_FILE}
+    ;;
+  *)
+    sed -i '/^use_hw_shader=/c\use_hw_shader=true' ${CONF_FILE}
+    sed -i '/^shaders_accurate_mul=/c\shaders_accurate_mul=true' ${CONF_FILE}
     ;;
 esac
 
@@ -266,30 +259,20 @@ case "${SIMULATE_3DS_GPU_TIMINGS}" in
   *) sed -i '/^simulate_3ds_gpu_timings=/c\simulate_3ds_gpu_timings=false' ${CONF_FILE};;
 esac
 
-# Anti-aliasing - unset keeps the value from the ini template
+# Anti-aliasing - default to none
+sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
+
 case "${ANTIALIASING}" in
-  0) sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
-     sed -i '/^antialiasing=/c\antialiasing=0' ${CONF_FILE};;
-  1) sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
-     sed -i '/^antialiasing=/c\antialiasing=1' ${CONF_FILE};;
-  2) sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
-     sed -i '/^antialiasing=/c\antialiasing=2' ${CONF_FILE};;
-  3) sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
-     sed -i '/^antialiasing=/c\antialiasing=3' ${CONF_FILE};;
-  4) sed -i '/^antialiasing\\default=/c\antialiasing\\default=false' ${CONF_FILE}
-     sed -i '/^antialiasing=/c\antialiasing=4' ${CONF_FILE};;
+  1|2|3|4) sed -i '/^antialiasing=/c\antialiasing=${ANTIALIASING}' ${CONF_FILE};;
+  *) sed -i '/^antialiasing=/c\antialiasing=0' ${CONF_FILE};;
 esac
 
-# V-Sync - unset keeps the value from the ini template
+# V-Sync - default to on
+sed -i '/^use_vsync\\default=/c\use_vsync\\default=false' ${CONF_FILE}
+
 case "${VSYNC}" in
-  1)
-    sed -i '/^use_vsync\\default=/c\use_vsync\\default=false' ${CONF_FILE}
-    sed -i '/^use_vsync=/c\use_vsync=true' ${CONF_FILE}
-    ;;
-  0)
-    sed -i '/^use_vsync\\default=/c\use_vsync\\default=false' ${CONF_FILE}
-    sed -i '/^use_vsync=/c\use_vsync=false' ${CONF_FILE}
-    ;;
+  0) sed -i '/^use_vsync=/c\use_vsync=false' ${CONF_FILE};;
+  *) sed -i '/^use_vsync=/c\use_vsync=true' ${CONF_FILE};;
 esac
 
 # Simulate Headphones Plugged - default to false
@@ -300,10 +283,12 @@ case "${SIMULATE_HEADPHONES_PLUGGED}" in
   *) sed -i '/^simulate_headphones_plugged=/c\simulate_headphones_plugged=false' ${CONF_FILE};;
 esac
 
-# Audio Stretching - unset keeps the value from the ini template
+# Audio Stretching - default to false
+sed -i '/^enable_audio_stretching\\default=/c\enable_audio_stretching\\default=false' ${CONF_FILE}
+
 case "${AUDIO_STRETCHING}" in
-  0) sed -i '/^enable_audio_stretching=/c\enable_audio_stretching=false' ${CONF_FILE};;
   1) sed -i '/^enable_audio_stretching=/c\enable_audio_stretching=true' ${CONF_FILE};;
+  *) sed -i '/^enable_audio_stretching=/c\enable_audio_stretching=false' ${CONF_FILE};;
 esac
 
 # QT platform - some device / screen combinations need xcb

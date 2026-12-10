@@ -27,13 +27,10 @@ fi
 
 PKG_CMAKE_OPTS_TARGET+=" -DENABLE_FFMPEG=OFF \
                          -DENABLE_OPENGL=ON \
-                         -DENABLE_QT=ON \
                          -DENABLE_QT_TRANSLATION=OFF \
-                         -DENABLE_ROOM=OFF \
+                         -DENABLE_ROOM_STANDALONE=OFF \
                          -DENABLE_SDL2=ON \
-                         -DENABLE_TESTS=OFF \
-                         -DENABLE_VULKAN=ON \
-                         -DUSE_DISCORD_PRESENCE=OFF"
+                         -DENABLE_TESTS=OFF"
 
 pre_configure_target() {
   export CXXFLAGS+=-fpch-preprocess
