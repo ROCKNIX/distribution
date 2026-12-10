@@ -13,6 +13,10 @@ PPSSPP_INI="PSP/SYSTEM/ppsspp.ini"
 if [ ! -d "${CONF_DIR}" ]
 then
   cp -rf ${SOURCE_DIR} ${CONF_DIR}
+else
+  # Assets and cheat DB change between versions, refresh them for existing configs
+  cp -rf ${SOURCE_DIR}/assets/. ${CONF_DIR}/assets/
+  cp -u ${SOURCE_DIR}/PSP/Cheats/cheat.db ${CONF_DIR}/PSP/Cheats/cheat.db
 fi
 
 # Check if savestate dir exists
@@ -90,9 +94,9 @@ fi
 
   #VSYNC
 	if [ "${VSYNC}" = "1" ]; then
-		sed -i '/^VSyncInterval =/c\VSyncInterval = True' ${CONF_DIR}/${PPSSPP_INI}
-	else
-		sed -i '/^VSyncInterval =/c\VSyncInterval = False' ${CONF_DIR}/${PPSSPP_INI}
+		sed -i '/^VerticalSync =/c\VerticalSync = True' ${CONF_DIR}/${PPSSPP_INI}
+	elif [ "${VSYNC}" = "0" ]; then
+		sed -i '/^VerticalSync =/c\VerticalSync = False' ${CONF_DIR}/${PPSSPP_INI}
 	fi
 
   #Clock Speed

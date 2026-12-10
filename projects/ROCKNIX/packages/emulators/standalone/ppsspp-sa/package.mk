@@ -2,12 +2,12 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="ppsspp-sa"
-PKG_VERSION="afbc66a318b86432642b532c575241f3716642ef" # v1.20.2
-CHEAT_DB_VERSION="7c9fe1ae71155626cea767aed53f968de9f4051f" # Update cheat.db (17/01/2026)
+PKG_VERSION="30ac244e064748164c2ea4a135a597761aa1ab63" # v2.0
+CHEAT_DB_VERSION="3c471523c923e6a3dcd57f68bbee97ffcdfd413c" # Update cheat.db (02/12/2026)
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/hrydgard/ppsspp"
 PKG_URL="${PKG_SITE}.git"
-PKG_DEPENDS_TARGET="toolchain libzip SDL2 zlib"
+PKG_DEPENDS_TARGET="toolchain libzip SDL3 SDL3_ttf zlib"
 PKG_LONGDESC="PPSSPPDL"
 PKG_PATCH_DIRS+="${DEVICE}"
 
@@ -89,7 +89,7 @@ makeinstall_target() {
     cp -a ${PKG_DIR}/config/* ${INSTALL}/usr/config/ppsspp
     cp -a `find . -name "assets" | xargs echo` ${INSTALL}/usr/config/ppsspp
     rm -f ${INSTALL}/usr/config/ppsspp/assets/gamecontrollerdb.txt
-    ln -sf NotoSansJP-Regular.ttf ${INSTALL}/usr/config/ppsspp/assets/Roboto-Condensed.ttf
+    ln -sf NotoSansJP-Regular.ttf ${INSTALL}/usr/config/ppsspp/assets/Roboto_Condensed-Regular.ttf
     curl -Lo ${INSTALL}/usr/config/ppsspp/PSP/Cheats/cheat.db https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/${CHEAT_DB_VERSION}/cheat.db
 
   mkdir -p ${INSTALL}/usr/config/ppsspp/PSP/SYSTEM
