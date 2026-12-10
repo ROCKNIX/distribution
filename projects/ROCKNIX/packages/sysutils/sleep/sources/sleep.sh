@@ -139,6 +139,9 @@ case $1 in
         brightness set 2 ${BRIGHTNESS_2} >${EVENTLOG} 2>&1
     fi
 
+    # the compositor may reset the gamma LUT across suspend
+    systemctl try-restart panelcalib.service >${EVENTLOG} 2>&1
+
     quirks post
     rocknix-games-freeze thaw >${EVENTLOG} 2>&1
     ;;
