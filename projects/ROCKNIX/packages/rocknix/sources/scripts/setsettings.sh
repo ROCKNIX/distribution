@@ -272,9 +272,9 @@ function clear_setting() {
       log "Remove setting [${1}]"
       if [ ! -f "${TMP_CONFIG}.sed" ]
       then
-          echo -n 'sed -i "/^'${1}'/d;' >${TMP_CONFIG}.sed
+          echo -n 'sed -i "/^'${1}' = /d;' >${TMP_CONFIG}.sed
       else
-          echo -n ' /^'${1}'/d;' >>${TMP_CONFIG}.sed
+          echo -n ' /^'${1}' = /d;' >>${TMP_CONFIG}.sed
       fi
 }
 
@@ -692,6 +692,8 @@ function set_integerscale() {
 function set_shader() {
     local SHADER="$(game_setting shaderset)"
     case ${SHADER} in
+        "")
+        ;;
         0|false|none)
             add_setting "none" "video_shader_enable" "false"
         ;;
