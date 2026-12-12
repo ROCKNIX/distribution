@@ -1,0 +1,104 @@
+From 87b6c463e777cd3f246a7307678e9340634987df Mon Sep 17 00:00:00 2001
+From: Max 3 Pro device tree <max3pro@localhost>
+Date: Fri, 11 Dec 2026 11:33:47 +1100
+Subject: [PATCH 38/40] clk: meson: g12b: move the CPU clusters off the parking
+ clock at probe
+
+U-Boot on the Powkiddy RGB10 Max 3 Pro leaves the Cortex-A73 cluster
+running from cpub_clk_dyn1 (fclk_div2, undivided), the branch the dyn0
+notifier uses as its parking clock, with cpub_clk_dyn0 idle on xtal.
+At 1 GHz and above that never matters: 1 GHz rounds to the current
+rate and the higher rates come from sys_pll. The first rate below 1 GHz
+changes cpub_clk_dyn0, and its PRE_RATE_CHANGE notifier switches
+cpub_clk_dyn1_sel to xtal while the A73s still run from it. That
+glitches the clock of the CPU doing the change: with A73 OPPs below
+1 GHz the board panicked in sugov:2 (stack corruption, pc and lr 0,
+returning to meson_clk_cpu_dyndiv_set_rate) or froze within minutes.
+The A53 cluster is left on cpu_clk_dyn0 by U-Boot and never had the
+problem.
+
+Before the notifiers are registered, copy the parking branch's source
+to dyn0 (undivided) while dyn0 is idle and switch cpu_clk_dyn over to
+it, so the parking branch is only used for parking. Done for both
+clusters; it is a no-op for one already on dyn0.
+
+Tested on the Max 3 Pro with A73 OPPs at 100, 250, 500 and 666.67 MHz:
+the A73 moves to cpub_clk_dyn0 at probe, a 30 minute bursty schedutil
+soak on all six CPUs made 161582 A73 rate changes (about 12400 at each
+rate below 1 GHz) with no fault, and the rates measured with a
+dependent add loop match the OPPs.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+---
+ drivers/clk/meson/g12a.c | 48 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/drivers/clk/meson/g12a.c b/drivers/clk/meson/g12a.c
+index d0d4c7b6dc82..2f6a5e507d90 100644
+--- a/drivers/clk/meson/g12a.c
++++ b/drivers/clk/meson/g12a.c
+@@ -5272,6 +5272,43 @@ static int g12a_dvfs_setup_common(struct device *dev, struct clk_hw **hws)
+ 	return 0;
+ }
+ 
++/*
++ * U-Boot can leave a cluster running from the parking branch (cpu_clk_dyn1,
++ * fclk_div2 undivided) instead of cpu_clk_dyn0. The cpu_clk_dyn0 notifier
++ * switches cpu_clk_dyn1_sel to xtal before every dyn0 change, which on a
++ * live branch glitches the clock of the CPU doing it. Copy the parking
++ * setup to dyn0 and move over while dyn0 is idle, before any notifier is
++ * registered, so the parking branch is only ever used for parking.
++ */
++static void g12a_cpu_clk_leave_parking(struct device *dev, const char *name,
++				       struct clk_hw *dyn, struct clk_hw *dyn0,
++				       struct clk_hw *dyn0_sel,
++				       struct clk_hw *dyn1,
++				       struct clk_hw *dyn1_sel)
++{
++	struct clk_hw *src;
++
++	if (clk_hw_get_parent(dyn) != dyn1)
++		return;
++
++	if (clk_hw_get_parent(dyn1) != dyn1_sel) {
++		dev_warn(dev, "%s: running from a divided parking clock\n", name);
++		return;
++	}
++
++	src = clk_hw_get_parent(dyn1_sel);
++	if (!src || clk_hw_set_parent(dyn0_sel, src) ||
++	    clk_hw_set_parent(dyn0, dyn0_sel)) {
++		dev_warn(dev, "%s: could not set up cpu_clk_dyn0\n", name);
++		return;
++	}
++
++	clk_hw_set_parent(dyn, dyn0);
++	udelay(100);
++	dev_info(dev, "%s: moved off the parking clock (%s, %lu Hz)\n", name,
++		 clk_hw_get_name(src), clk_hw_get_rate(dyn));
++}
++
+ static int g12b_dvfs_setup(struct platform_device *pdev)
+ {
+ 	struct clk_hw **hws = g12b_hw_clks;
+@@ -5280,6 +5317,17 @@ static int g12b_dvfs_setup(struct platform_device *pdev)
+ 	struct clk_hw *xtal;
+ 	int ret;
+ 
++	g12a_cpu_clk_leave_parking(dev, "cpu_clk", &g12a_cpu_clk_dyn.hw,
++				   &g12a_cpu_clk_dyn0.hw,
++				   &g12a_cpu_clk_dyn0_sel.hw,
++				   &g12a_cpu_clk_dyn1.hw,
++				   &g12a_cpu_clk_dyn1_sel.hw);
++	g12a_cpu_clk_leave_parking(dev, "cpub_clk", &g12b_cpub_clk_dyn.hw,
++				   &g12b_cpub_clk_dyn0.hw,
++				   &g12b_cpub_clk_dyn0_sel.hw,
++				   &g12b_cpub_clk_dyn1.hw,
++				   &g12b_cpub_clk_dyn1_sel.hw);
++
+ 	ret = g12a_dvfs_setup_common(dev, hws);
+ 	if (ret)
+ 		return ret;
+-- 
+2.47.3
+
