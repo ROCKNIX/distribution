@@ -22,6 +22,10 @@ make_target() {
       MALI_PLATFORM="meson"
       EXTRA_PLATFORM_CONFIG="  CONFIG_MALI_DEVFREQ=y"
       ;;
+    H700)
+      MALI_PLATFORM="devicetree"
+      EXTRA_PLATFORM_CONFIG="  CONFIG_MALI_DEVFREQ=y"
+      ;;
     *)
       MALI_PLATFORM="devicetree"
       ;;

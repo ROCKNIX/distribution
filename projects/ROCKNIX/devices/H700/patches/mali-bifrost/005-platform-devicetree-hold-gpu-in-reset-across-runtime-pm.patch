@@ -1,0 +1,80 @@
+Subject: [PATCH] platform/devicetree: hold GPU in reset across runtime PM
+
+Deassert the GPU reset before enabling clocks on runtime resume and
+assert it after disabling them on runtime suspend, as panfrost does.
+Also run the runtime-off path on teardown so regulators stay balanced.
+---
+--- a/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/mali_kbase_runtime_pm.c
++++ b/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/mali_kbase_runtime_pm.c
+@@ -293,6 +293,8 @@ static int kbase_device_runtime_init(struct kbase_device *kbdev)
+ 	return ret;
+ }
+ 
++static void pm_callback_runtime_off(struct kbase_device *kbdev);
++
+ static void kbase_device_runtime_disable(struct kbase_device *kbdev)
+ {
+ 	dev_dbg(kbdev->dev, "%s\n", __func__);
+@@ -302,14 +304,49 @@ static void kbase_device_runtime_disable(struct kbase_device *kbdev)
+ 			 __func__, atomic_read(&kbdev->dev->power.usage_count));
+ 
+ 	pm_runtime_disable(kbdev->dev);
++
++	/*
++	 * Teardown resumes the device one last time and nothing suspends it
++	 * again before the power domain is detached. Run the runtime-off path
++	 * by hand so clocks/regulators stay balanced (avoids the
++	 * _regulator_put() enable_count WARN) and the GPU is held in reset
++	 * when the domain is powered down.
++	 */
++	if (!pm_runtime_status_suspended(kbdev->dev)) {
++		pm_callback_runtime_off(kbdev);
++		pm_runtime_set_suspended(kbdev->dev);
++	}
+ }
+ #endif /* KBASE_PM_RUNTIME */
+ 
++static void gpu_resets_set(bool assert)
++{
++	int i;
++
++	if (!resets)
++		return;
++
++	for (i = 0; i < nr_resets; i++) {
++		if (assert)
++			reset_control_assert(resets[i]);
++		else
++			reset_control_deassert(resets[i]);
++	}
++}
++
+ static int pm_callback_runtime_on(struct kbase_device *kbdev)
+ {
+ 	dev_dbg(kbdev->dev, "%s\n", __func__);
+ 
+ #if !MALI_USE_CSF
++	/*
++	 * Release the GPU bus reset before ungating its clocks, matching
++	 * panfrost's runtime resume ordering on Allwinner H616/H700.
++	 */
++	if (resets) {
++		gpu_resets_set(false);
++		udelay(10);
++	}
+ 	enable_gpu_power_control(kbdev);
+ #endif
+ 	return 0;
+@@ -321,6 +358,12 @@ static void pm_callback_runtime_off(struct kbase_device *kbdev)
+ 
+ #if !MALI_USE_CSF
+ 	disable_gpu_power_control(kbdev);
++	/*
++	 * Hold the GPU in reset before genpd powers the domain down. Removing
++	 * power from the H616/H700 GPU domain while RST_BUS_GPU is deasserted
++	 * hangs the system.
++	 */
++	gpu_resets_set(true);
+ #endif
+ }
+ 

@@ -40,7 +40,7 @@ esac
 
 # new repo base from jeffycn mirror
 case "${DEVICE}" in
-  RK3326|RK3566|RK3576|RK3588)
+  RK3326|RK3566|RK3576|RK3588|H700)
     PKG_SITE="https://github.com/JeffyCN/mirrors"
     PKG_SHA256="54b8af924f582f7da7e120fbad4812a502cc7cc67f6d6ab061377cb403f3eb2d"
     PKG_VERSION="4233031d818e97a19e8a9cdbbd5c15795ededd93"
@@ -94,14 +94,21 @@ post_makeinstall_target() {
   patchelf --add-needed libmali.so.1 "${INSTALL}"/usr/lib*/libmali-hook.so.1
 
   # S922X - mali vulkan libs need moving
-  if [[ "${DEVICE}" =~ S922X|RK3326|RK3566|RK3576|RK3588 ]] && [ "${ARCH}" = "aarch64" ]; then
+  if [[ "${DEVICE}" =~ S922X|RK3326|RK3566|RK3576|RK3588|H700 ]] && [ "${ARCH}" = "aarch64" ]; then
     mv "${INSTALL}"/usr/lib/mali/libMaliVulkan.* "${INSTALL}"/usr/lib/
   fi
-  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576|RK3588 ]] && [ "${ARCH}" = "arm" ]; then
+  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576|RK3588|H700 ]] && [ "${ARCH}" = "arm" ]; then
     mv "${INSTALL}"/usr/lib32/mali/libMaliVulkan.* "${INSTALL}"/usr/lib32/
   fi
-  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576|RK3588 ]]; then
+  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576|RK3588|H700 ]]; then
     rm -f "${INSTALL}"/etc/profile.d/mali-priority.sh
   fi
 
+  # H700 Mali-G31 has no AFBC; must run after patchelf, the script checks the exact file
+  if [ "${DEVICE}" = "H700" ] && [ "${ARCH}" = "aarch64" ]; then
+    python3 "${PKG_DIR}/scripts/patch-libmali-noafbc.py" "${INSTALL}/usr/lib/libmali.so.1.10.0"
+  fi
+  if [ "${DEVICE}" = "H700" ] && [ "${ARCH}" = "arm" ]; then
+    python3 "${PKG_DIR}/scripts/patch-libmali-noafbc.py" "${INSTALL}/usr/lib32/libmali.so.1.10.0"
+  fi
 }
