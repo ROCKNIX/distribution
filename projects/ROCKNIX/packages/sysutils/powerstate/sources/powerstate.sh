@@ -10,6 +10,16 @@
 
 . /etc/profile
 
+set_charge_led() {
+  [ "${DEVICE_LED_CHARGING}" = "true" ] || return 0
+
+  if [ -n "${DEVICE_CHARGE_LED_UPDATE}" ]; then
+    "${DEVICE_CHARGE_LED_UPDATE}"
+  else
+    ledcontrol "$1"
+  fi
+}
+
 BATCNT=0
 unset CURRENT_MODE
 unset AC_STATUS
@@ -30,16 +40,12 @@ while true; do
           GPUPROFILE="auto"
         fi
         gpu_performance_level ${GPUPROFILE}
-        if [ "${DEVICE_LED_CHARGING}" = "true" ]; then
-          ledcontrol discharging
-        fi
+        set_charge_led discharging
       ;;
       *)
         log $0 "Switching to performance mode."
         gpu_performance_level auto
-        if [ "${DEVICE_LED_CHARGING}" = "true" ]; then
-          ledcontrol charging
-        fi
+        set_charge_led charging
       ;;
     esac
     CURRENT_MODE="${AC_STATUS}"
