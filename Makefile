@@ -26,7 +26,7 @@ src-pkg:
 docs:
 	./tools/foreach './scripts/clean emulators && ./scripts/build emulators'
 
-world: RK3588 RK3576 RK3566 RK3326 RK3399 S922X SM8250 SM8550 H700 SM8650 SM8750
+world: RK3588 RK3576 RK3566 RK3326 RK3399 S922X SM8250 SM8550 H700 SM8650 SM8750 SM7675
 
 kconfig-olddefconfig-%:
 	DEVICE=$* ./tools/adjust_kernel_config olddefconfig
@@ -97,6 +97,10 @@ SM8550:
 	unset DEVICE_ROOT
 	PROJECT=ROCKNIX DEVICE=SM8550 ARCH=arm ./scripts/build_distro
 	PROJECT=ROCKNIX DEVICE=SM8550 ARCH=aarch64 ./scripts/build_distro
+
+SM7675:
+	unset DEVICE_ROOT
+	PROJECT=ROCKNIX DEVICE=SM7675 ARCH=aarch64 ./scripts/build_distro
 
 SM8650:
 	unset DEVICE_ROOT

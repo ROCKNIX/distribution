@@ -21,7 +21,7 @@ PKG_CONFIGURE_OPTS_TARGET="--host=${TARGET_NAME} \
                            --enable-optimizations"
 
 case ${DEVICE} in
-  SM8550|SM8650)
+  SM8550|SM7675|SM8650)
     PKG_CONFIGURE_OPTS_TARGET+=" --disable-opengl-game --disable-opengl-game-classic --disable-opengl-game-shaders --opengl-mode=none"
     ;;
   *)

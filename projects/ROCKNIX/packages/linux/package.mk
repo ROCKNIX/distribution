@@ -32,6 +32,12 @@ case ${DEVICE} in
     PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
     PKG_PATCH_DIRS+=" 7.3"
     ;;
+  SM7675)
+    PKG_VERSION="66fca582bc040f959280a73546b35dc264697185"
+    PKG_SHA256="4aad6316584820fd274c8da912f0d14bee732e2bfc49553da97ef2820637182f"
+    PKG_URL="https://github.com/OpenHandheldCollective/linux/archive/${PKG_VERSION}.tar.gz"
+    PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
+    ;;
   S922X)
     PKG_VERSION="7.3.9"
     PKG_SHA256="0b4e36affa68dcfe85fee4575e1760060fbf5d47b1794d63f9509c1a5dcc34ae"

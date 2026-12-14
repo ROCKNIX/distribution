@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="extra-firmware"
-PKG_VERSION="3e94f9e4442618a4d17634095281ebf82482a6d4"
-PKG_SHA256="0350b37d09ff4fea1b1ebef5dd2b4b2482cee97df5d1bd729d1248caf3cfb3c7"
+PKG_VERSION="c7345cf08a5761988a280c1151ed418c496cf891"
+PKG_SHA256="228ed33eab434273520004166091628370a2413dd71d6be7c15e2450c45e6e8a"
 PKG_LICENSE="proprietary"
 PKG_SITE="https://github.com/ROCKNIX/extra-firmware"
 PKG_URL="https://github.com/ROCKNIX/extra-firmware/archive/${PKG_VERSION}.tar.gz"
@@ -17,6 +17,7 @@ makeinstall_target() {
     "SM4450") cp -a SM4450/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM6115") cp -a SM6115/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM6450") cp -a SM6450/* ${INSTALL}/$(get_full_firmware_dir) ;;
+    "SM7675") cp -a SM7675/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM8250") cp -a SM8250/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM8550") cp -a SM8550/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM8650") cp -a SM8650/* ${INSTALL}/$(get_full_firmware_dir) ;;
