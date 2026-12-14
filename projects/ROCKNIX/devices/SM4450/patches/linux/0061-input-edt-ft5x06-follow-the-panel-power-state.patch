@@ -15,34 +15,137 @@ Subject: [PATCH] input: edt-ft5x06: follow the panel power state
  #define WORK_REGISTER_THRESHOLD		0x00
  #define WORK_REGISTER_REPORT_RATE	0x08
  #define WORK_REGISTER_GAIN		0x30
-@@ -119,6 +121,11 @@
+@@ -119,6 +121,12 @@ struct edt_ft5x06_ts_data {
  
  	struct regmap *regmap;
  
 +	struct drm_panel_follower panel_follower;
 +	struct work_struct panel_on_work;
 +	bool is_panel_follower;
++	bool setup_pending;
 +	bool irq_off;
 +
  #if defined(CONFIG_DEBUG_FS)
  	u8 *raw_buffer;
  	size_t raw_bufsize;
-@@ -1111,8 +1118,67 @@
- 
- 	regulator_disable(data->vcc);
+@@ -1113,16 +1121,177 @@ static void edt_ft5x06_disable_regulators(void *arg)
  	regulator_disable(data->iovcc);
+ }
+ 
++/*
++ * Identify the controller, read its parameters, then register the input
++ * device and its interrupt. A controller inside the display IC only
++ * answers once the panel is on; *no_answer tells the caller the identify
++ * read failed.
++ */
++static int edt_ft5x06_ts_setup(struct edt_ft5x06_ts_data *tsdata,
++			       bool *no_answer)
++{
++	struct i2c_client *client = tsdata->client;
++	struct input_dev *input = tsdata->input;
++	unsigned long irq_flags;
++	unsigned int val;
++	u32 report_rate;
++	int error;
++
++	*no_answer = false;
++	error = edt_ft5x06_ts_identify(client, tsdata);
++	if (error) {
++		*no_answer = true;
++		return error;
++	}
++
++	/*
++	 * Dummy read access. EP0700MLP1 returns bogus data on the first
++	 * register read access and ignores writes.
++	 */
++	regmap_read(tsdata->regmap, 0x00, &val);
++
++	edt_ft5x06_ts_set_tdata_parameters(tsdata);
++	edt_ft5x06_ts_set_regs(tsdata);
++	edt_ft5x06_ts_get_defaults(&client->dev, tsdata);
++	edt_ft5x06_ts_get_parameters(tsdata);
++
++	if (tsdata->reg_addr.reg_report_rate != NO_REGISTER &&
++	    !device_property_read_u32(&client->dev,
++				      "report-rate-hz", &report_rate)) {
++		if (tsdata->version == EDT_M06)
++			tsdata->report_rate = clamp_val(report_rate, 30, 140);
++		else
++			tsdata->report_rate = clamp_val(report_rate, 1, 255);
++
++		if (report_rate != tsdata->report_rate)
++			dev_warn(&client->dev,
++				 "report-rate %dHz is unsupported, use %dHz\n",
++				 report_rate, tsdata->report_rate);
++
++		if (tsdata->version == EDT_M06)
++			tsdata->report_rate /= 10;
++
++		regmap_write(tsdata->regmap, tsdata->reg_addr.reg_report_rate,
++			     tsdata->report_rate);
++	}
++
++	dev_dbg(&client->dev,
++		"Model \"%s\", Rev. \"%s\", %dx%d sensors\n",
++		tsdata->name, tsdata->fw_version, tsdata->num_x, tsdata->num_y);
++
++	input->name = tsdata->name;
++	input->id.bustype = BUS_I2C;
++	input->dev.parent = &client->dev;
++
++	input_set_abs_params(input, ABS_MT_POSITION_X,
++			     0, tsdata->num_x * 64 - 1, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y,
++			     0, tsdata->num_y * 64 - 1, 0, 0);
++
++	touchscreen_parse_properties(input, true, &tsdata->prop);
++
++	error = input_mt_init_slots(input, tsdata->max_support_points,
++				    INPUT_MT_DIRECT);
++	if (error) {
++		dev_err(&client->dev, "Unable to init MT slots.\n");
++		return error;
++	}
++
++	irq_flags = irq_get_trigger_type(client->irq);
++	if (irq_flags == IRQF_TRIGGER_NONE)
++		irq_flags = IRQF_TRIGGER_FALLING;
++	irq_flags |= IRQF_ONESHOT;
++
++	error = devm_request_threaded_irq(&client->dev, client->irq,
++					  NULL, edt_ft5x06_ts_isr, irq_flags,
++					  client->name, tsdata);
++	if (error) {
++		dev_err(&client->dev, "Unable to request touchscreen IRQ.\n");
++		return error;
++	}
++
++	return input_register_device(input);
 +}
 +
 +static void edt_ft5x06_panel_on_work(struct work_struct *work)
 +{
 +	struct edt_ft5x06_ts_data *tsdata =
 +		container_of(work, struct edt_ft5x06_ts_data, panel_on_work);
++	bool no_answer;
++	int error;
 +
 +	if (tsdata->reset_gpio) {
 +		gpiod_set_value_cansleep(tsdata->reset_gpio, 1);
 +		usleep_range(5000, 6000);
 +		gpiod_set_value_cansleep(tsdata->reset_gpio, 0);
 +		msleep(300);
++	}
++
++	if (tsdata->setup_pending) {
++		error = edt_ft5x06_ts_setup(tsdata, &no_answer);
++		if (error)
++			dev_err(&tsdata->client->dev,
++				"touchscreen setup failed: %d\n", error);
++		else
++			tsdata->setup_pending = false;
++		return;
 +	}
 +
 +	edt_ft5x06_restore_reg_parameters(tsdata);
@@ -70,7 +173,7 @@ Subject: [PATCH] input: edt-ft5x06: follow the panel power state
 +
 +	cancel_work_sync(&tsdata->panel_on_work);
 +
-+	if (!tsdata->irq_off) {
++	if (!tsdata->setup_pending && !tsdata->irq_off) {
 +		tsdata->irq_off = true;
 +		disable_irq(tsdata->client->irq);
 +	}
@@ -78,8 +181,8 @@ Subject: [PATCH] input: edt-ft5x06: follow the panel power state
 +	gpiod_set_value_cansleep(tsdata->reset_gpio, 1);
 +
 +	return 0;
- }
- 
++}
++
 +static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
 +	.panel_enabled = edt_ft5x06_panel_enabled,
 +	.panel_disabling = edt_ft5x06_panel_disabling,
@@ -95,10 +198,87 @@ Subject: [PATCH] input: edt-ft5x06: follow the panel power state
  static int edt_ft5x06_ts_probe(struct i2c_client *client)
  {
  	const struct i2c_device_id *id = i2c_client_get_device_id(client);
-@@ -1325,6 +1391,23 @@
- 	if (error)
- 		return error;
+ 	const struct edt_i2c_chip_data *chip_data;
+ 	struct edt_ft5x06_ts_data *tsdata;
+-	unsigned int val;
+ 	struct input_dev *input;
+-	unsigned long irq_flags;
++	bool no_answer;
+ 	int error;
+-	u32 report_rate;
  
+ 	dev_dbg(&client->dev, "probing for EDT FT5x06 I2C\n");
+ 
+@@ -1249,82 +1418,34 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
+ 	tsdata->factory_mode = false;
+ 	i2c_set_clientdata(client, tsdata);
+ 
+-	error = edt_ft5x06_ts_identify(client, tsdata);
++	error = edt_ft5x06_ts_setup(tsdata, &no_answer);
++	if (error && !(no_answer && drm_is_panel_follower(&client->dev)))
++		return dev_err_probe(&client->dev, error,
++				     "touchscreen probe failed\n");
+ 	if (error) {
+-		dev_err(&client->dev, "touchscreen probe failed\n");
+-		return error;
+-	}
+-
+-	/*
+-	 * Dummy read access. EP0700MLP1 returns bogus data on the first
+-	 * register read access and ignores writes.
+-	 */
+-	regmap_read(tsdata->regmap, 0x00, &val);
+-
+-	edt_ft5x06_ts_set_tdata_parameters(tsdata);
+-	edt_ft5x06_ts_set_regs(tsdata);
+-	edt_ft5x06_ts_get_defaults(&client->dev, tsdata);
+-	edt_ft5x06_ts_get_parameters(tsdata);
+-
+-	if (tsdata->reg_addr.reg_report_rate != NO_REGISTER &&
+-	    !device_property_read_u32(&client->dev,
+-				      "report-rate-hz", &report_rate)) {
+-		if (tsdata->version == EDT_M06)
+-			tsdata->report_rate = clamp_val(report_rate, 30, 140);
+-		else
+-			tsdata->report_rate = clamp_val(report_rate, 1, 255);
+-
+-		if (report_rate != tsdata->report_rate)
+-			dev_warn(&client->dev,
+-				 "report-rate %dHz is unsupported, use %dHz\n",
+-				 report_rate, tsdata->report_rate);
+-
+-		if (tsdata->version == EDT_M06)
+-			tsdata->report_rate /= 10;
+-
+-		regmap_write(tsdata->regmap, tsdata->reg_addr.reg_report_rate,
+-			     tsdata->report_rate);
++		dev_info(&client->dev,
++			 "controller not answering (%d), finishing when the panel is on\n",
++			 error);
++		tsdata->setup_pending = true;
+ 	}
+ 
+-	dev_dbg(&client->dev,
+-		"Model \"%s\", Rev. \"%s\", %dx%d sensors\n",
+-		tsdata->name, tsdata->fw_version, tsdata->num_x, tsdata->num_y);
+-
+-	input->name = tsdata->name;
+-	input->id.bustype = BUS_I2C;
+-	input->dev.parent = &client->dev;
+-
+-	input_set_abs_params(input, ABS_MT_POSITION_X,
+-			     0, tsdata->num_x * 64 - 1, 0, 0);
+-	input_set_abs_params(input, ABS_MT_POSITION_Y,
+-			     0, tsdata->num_y * 64 - 1, 0, 0);
+-
+-	touchscreen_parse_properties(input, true, &tsdata->prop);
+-
+-	error = input_mt_init_slots(input, tsdata->max_support_points,
+-				    INPUT_MT_DIRECT);
+-	if (error) {
+-		dev_err(&client->dev, "Unable to init MT slots.\n");
+-		return error;
+-	}
 +	if (drm_is_panel_follower(&client->dev)) {
 +		INIT_WORK(&tsdata->panel_on_work, edt_ft5x06_panel_on_work);
 +		error = devm_add_action_or_reset(&client->dev,
@@ -106,20 +286,44 @@ Subject: [PATCH] input: edt-ft5x06: follow the panel power state
 +						 tsdata);
 +		if (error)
 +			return error;
-+
+ 
+-	irq_flags = irq_get_trigger_type(client->irq);
+-	if (irq_flags == IRQF_TRIGGER_NONE)
+-		irq_flags = IRQF_TRIGGER_FALLING;
+-	irq_flags |= IRQF_ONESHOT;
 +		tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
 +		error = devm_drm_panel_add_follower(&client->dev,
 +						    &tsdata->panel_follower);
 +		if (error)
 +			return error;
-+
+ 
+-	error = devm_request_threaded_irq(&client->dev, client->irq,
+-					  NULL, edt_ft5x06_ts_isr, irq_flags,
+-					  client->name, tsdata);
+-	if (error) {
+-		dev_err(&client->dev, "Unable to request touchscreen IRQ.\n");
+-		return error;
 +		tsdata->is_panel_follower = true;
-+	}
-+
+ 	}
+ 
+-	error = input_register_device(input);
+-	if (error)
+-		return error;
+-
  	edt_ft5x06_ts_prepare_debugfs(tsdata);
  
  	dev_dbg(&client->dev,
-@@ -1350,7 +1434,7 @@
+@@ -1340,6 +1461,9 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
+ {
+ 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+ 
++	if (tsdata->is_panel_follower)
++		cancel_work_sync(&tsdata->panel_on_work);
++
+ 	edt_ft5x06_ts_teardown_debugfs(tsdata);
+ }
+ 
+@@ -1350,7 +1474,7 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
  	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
  	int ret;
  
@@ -128,7 +332,7 @@ Subject: [PATCH] input: edt-ft5x06: follow the panel power state
  		return 0;
  
  	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
-@@ -1392,7 +1476,7 @@
+@@ -1392,7 +1516,7 @@ static int edt_ft5x06_ts_resume(struct device *dev)
  	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
  	int ret = 0;
  
