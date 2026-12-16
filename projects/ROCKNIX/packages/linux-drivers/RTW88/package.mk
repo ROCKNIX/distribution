@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="RTW88"
-PKG_VERSION="74e7d03cec5b278a0475b30e80cb8af204ba2c2b"
-PKG_SHA256="35eaea3b593b59a4bcf20b9b7ee873aa5ae789a1a8dd3f99df0cb27851359381"
+PKG_VERSION="f1dd7c3a5b87478ab23c3dbb1f8f0d6b82f3f71c"
+PKG_SHA256="88077509c6f3f62eaba62d2dd3c9abce188092d538e3e7734edee87ba20d00e3"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/lwfinger/rtw88"
 PKG_URL="https://github.com/lwfinger/rtw88/archive/${PKG_VERSION}.tar.gz"
