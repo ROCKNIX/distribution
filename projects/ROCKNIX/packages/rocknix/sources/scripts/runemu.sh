@@ -301,6 +301,11 @@ case ${EMULATOR} in
     (/usr/bin/setsettings.sh "${PLATFORM}" "${ROMNAME}" "${CORE}" --controllers="${CONTROLLERCONFIG}" --autosave="${AUTOSAVE}" --snapshot="${SNAPSHOT}" >${SET_SETTINGS_TMP})
 
     LOWERDECK_ENABLED=$(get_setting "lowerdeck" "${PLATFORM}" "${ROMNAME##*/}")
+    BOTTOM_SCREEN_TYPE=$(get_setting rocknix.bottomscreen.type)
+    case "${BOTTOM_SCREEN_TYPE:-vc}" in
+      vc|vc_cc) ;;
+      *) LOWERDECK_ENABLED=0 ;;
+    esac
     ### Enable RetroArch Network Control for this session on dual-screen devices
     ### so the bottom-screen UI can forward save-state / load-state / resume commands.
     if [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ] && [ "${LOWERDECK_ENABLED}" != "0" ]; then
