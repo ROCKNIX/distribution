@@ -3,7 +3,7 @@
 
 PKG_NAME="mame-lr"
 PKG_VERSION="5f5a07748ce5c239c4118463ce8e6473743d4859"
-PKG_SHA256="650b20826caf153e3ce89c5a7a805f595f5d007176df9372e36278dec95e85a0"
+PKG_SHA256="385603927a0f648b3cb7a237627cd257e864c40dff3acc240082d0825a8735ad"
 PKG_LICENSE="MAME"
 PKG_SITE="https://github.com/libretro/mame"
 PKG_URL="https://github.com/libretro/mame/archive/${PKG_VERSION}.tar.gz"
