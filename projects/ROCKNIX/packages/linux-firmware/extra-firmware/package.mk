@@ -19,7 +19,10 @@ makeinstall_target() {
       cp -a SM4450/* ${INSTALL}/$(get_full_firmware_dir)
       rm -r ${INSTALL}/$(get_full_firmware_dir)/qca ${INSTALL}/$(get_full_firmware_dir)/qcom/sm4450
       ;;
-    "SM6115") cp -a SM6115/* ${INSTALL}/$(get_full_firmware_dir) ;;
+    "SM6115")
+      cp -a SM6115/* ${INSTALL}/$(get_full_firmware_dir)
+      rm -r ${INSTALL}/$(get_full_firmware_dir)/qcom/sm6115 ${INSTALL}/$(get_full_firmware_dir)/aw88261_acf.bin
+      ;;
     "SM6450") cp -a SM6450/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM7675") cp -a SM7675/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM8250") cp -a SM8250/* ${INSTALL}/$(get_full_firmware_dir) ;;
