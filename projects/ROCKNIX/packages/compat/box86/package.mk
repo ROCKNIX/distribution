@@ -2,8 +2,8 @@
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
 PKG_NAME="box86"
-PKG_VERSION="39d3ed203323000c11f47b780f7468fa24a7185d"
-PKG_SHA256="0b01cfe0c7e1af14f52d8ebcc36fe8b47ff2d8d6a06cb423f3e4069ac4466f56"
+PKG_VERSION="bb716a2a6576cc06da811bf55e31e2f6f03b7596"
+PKG_SHA256="474bf47f4f03d40f0c664578c9eee90f29eaf3d25f5d86ffe4e50c603a44eaa6"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/ptitSeb/box86"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
