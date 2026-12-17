@@ -2,8 +2,8 @@
 # Copyright (C) 2023 JELOS (https://github.com/JustEnoughLinuxOS)
 
 PKG_NAME="box64"
-PKG_VERSION="2f130fab1d6e1a4ee8a71dc60cfdfcc839ad192a" # v0.4.4
-PKG_SHA256="ce844041092de3f44316bd1c033a3cc10024e5f798c1a8e8a58f046c6d967981"
+PKG_VERSION="e9f186d7d55bf3afdc257ddadd513a04674b92bb"
+PKG_SHA256="d022ccb2ff67f62cb46a19f78f827c6782e2d9cc322de79fa32d7c427a54ba0d"
 PKG_ARCH="aarch64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/ptitSeb/box64"
@@ -20,8 +20,17 @@ PKG_CMAKE_OPTS_TARGET="-DCMAKE_BUILD_TYPE=Release \
                        -DBOX32_BINFMT=On"
 
 case ${DEVICE} in
+  RK3326)
+    PKG_CMAKE_OPTS_TARGET+=" -DGOA_CLONE=On"
+    ;;
+  RK3399)
+    PKG_CMAKE_OPTS_TARGET+=" -DRK3399=On"
+    ;;
   RK3588)
     PKG_CMAKE_OPTS_TARGET+=" -DRK3588=On"
+    ;;
+  S922X|SM6115)
+    PKG_CMAKE_OPTS_TARGET+=" -DODROIDN2=On"
     ;;
   SM4450|SM6450)
     PKG_CMAKE_OPTS_TARGET+=" -DSD888=On"
