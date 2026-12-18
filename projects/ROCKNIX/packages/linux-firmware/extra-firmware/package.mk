@@ -36,7 +36,10 @@ makeinstall_target() {
       cp -a SM8650/* ${INSTALL}/$(get_full_firmware_dir)
       rm -r ${INSTALL}/$(get_full_firmware_dir)/qcom/{gen70900_aqe.fw,gen70900_sqe.fw,gmu_gen70900.bin,sm8650/ayaneo}
       ;;
-    "SM8750") cp -a SM8750/* ${INSTALL}/$(get_full_firmware_dir) ;;
+    "SM8750")
+      cp -a SM8750/* ${INSTALL}/$(get_full_firmware_dir)
+      rm -r ${INSTALL}/$(get_full_firmware_dir)/qca ${INSTALL}/$(get_full_firmware_dir)/qcom/sm8750/{gen80000_zap.mbn,ayn,konkr}
+      ;;
     "RK3566") cp -a RK3566/* ${INSTALL}/$(get_full_firmware_dir) ;;
   esac
 }
