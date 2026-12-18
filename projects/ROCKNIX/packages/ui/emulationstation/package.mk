@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="emulationstation"
-PKG_VERSION="55045b9b3010c97da1a0dfe0f8a2e4c2b07c8d2c"
-PKG_SHA256="b36c1f644d37bef7250ac574b5f8a19220053d117721708922079856c6e4563f"
+PKG_VERSION="dbeda55f43e124463ee61246563dfdfa67a87423"
+PKG_SHA256="db22eb0ae6f6be4c6b318de38f5aea07152008c87fd5719292de1002e1510438"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/ROCKNIX/emulationstation-next"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
@@ -103,7 +103,7 @@ EOF
 
   #ARMSX2's own Turnip ships only on these devices (see armsx2-sa)
   case ${DEVICE} in
-    SM4450|SM6115|SM8250|SM8550|SM8650|SDM845) ;;
+    SM4450|SM6115|SM7675|SM8250|SM8550|SM8650|SDM845) ;;
     *) xmlstarlet ed --inplace -d '//core[@name="armsx2-sa"]//feature[@name="vulkan driver"]' ${INSTALL}/usr/config/emulationstation/es_features.cfg ;;
   esac
 }
