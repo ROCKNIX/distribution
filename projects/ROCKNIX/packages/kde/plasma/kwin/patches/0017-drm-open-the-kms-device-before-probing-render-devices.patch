@@ -1,0 +1,70 @@
+From: ROCKNIX
+Subject: [PATCH] drm: open the KMS device before probing render devices
+
+The libmali EGL implementation opens /dev/dri/card0 during eglInitialize
+(and keeps the fd open). Since the first opener of a DRM device becomes
+its master, that fd holds master for the whole session, and the fd the
+DRM backend later opens for modesetting can never become master. Every
+atomic modeset then fails with EACCES ("Applying output configuration
+failed") and kwin ends up with zero outputs.
+
+Initialize the DRM backend before the render device scan (which triggers
+EGL initialization) so that the backend's fd is the first opener of the
+KMS node and becomes master. GpuManager::self() now creates the manager
+on demand, because DrmGpu's constructor needs it; createGpuManager()
+stays a no-op when it was already created lazily.
+
+---
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -37,6 +37,9 @@
+ 
+ GpuManager *GpuManager::self()
+ {
++    if (!s_self) {
++        s_self = std::make_unique<GpuManager>();
++    }
+     return s_self.get();
+ }
+ 
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -253,7 +253,9 @@
+ 
+ void Application::createGpuManager()
+ {
+-    GpuManager::s_self = std::make_unique<GpuManager>();
++    if (!GpuManager::s_self) {
++        GpuManager::s_self = std::make_unique<GpuManager>();
++    }
+ }
+ 
+ void Application::createOptions()
+--- a/src/main_wayland.cpp
++++ b/src/main_wayland.cpp
+@@ -142,9 +142,22 @@
+ {
+     createOptions();
+ 
+-    createGpuManager();
+-    if (!outputBackend()->initialize()) {
+-        std::exit(1);
++    // Some GPU user-space drivers (e.g. libmali) open the primary DRM node
++    // during EGL initialization. Since the first opener of a DRM device becomes
++    // its master, that would leave the DRM backend's fd without master rights
++    // and modesetting would fail with EACCES. Initialize the DRM backend before
++    // probing render devices so that it claims master; GpuManager is then
++    // created on demand by DrmGpu.
++    if (dynamic_cast<DrmBackend *>(outputBackend())) {
++        if (!outputBackend()->initialize()) {
++            std::exit(1);
++        }
++        createGpuManager();
++    } else {
++        createGpuManager();
++        if (!outputBackend()->initialize()) {
++            std::exit(1);
++        }
+     }
+ 
+     createInput();

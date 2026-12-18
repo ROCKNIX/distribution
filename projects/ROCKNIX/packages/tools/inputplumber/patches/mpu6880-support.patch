@@ -1,0 +1,99 @@
+Subject: [PATCH 1/1] inputplumber: add mpu6880 IMU support
+
+- Add mpu6880 to the AccelGryo3D driver glob so the name is recognized
+  (the HID Sensor Hub devices gyro_3d/accel_3d are unchanged in behavior).
+- find_trigger_for: track internal triggers (e.g. the MPU-6880's fifo
+  trigger) that do not expose trigger_now, and discover them by their
+  absence of scan_elements instead. Keep the sibling/prefix fallbacks.
+- read_available_rates / write_sample_rate: fall back to the device-level
+  sampling_frequency_available / sampling_frequency attributes, which are
+  all the MPU-6880 exposes.
+---
+diff --git a/src/input/source/iio.rs b/src/input/source/iio.rs
+--- a/src/input/source/iio.rs
++++ b/src/input/source/iio.rs
+@@ -142,8 +142,8 @@
+             return DriverType::BmiImu;
+         }
+ 
+-        if glob_match("{gyro_3d,accel_3d}", name) {
+-            log::info!("Detected HID Sensor Hub IMU: {name}");
++        if glob_match("{gyro_3d,accel_3d,mpu6880}", name) {
++            log::info!("Detected AccelGryo3D IMU: {name}");
+             return DriverType::AccelGryo3D;
+         }
+         log::debug!("No driver found for IIO Interface: {name}");
+diff --git a/src/drivers/iio_imu/info.rs b/src/drivers/iio_imu/info.rs
+--- a/src/drivers/iio_imu/info.rs
++++ b/src/drivers/iio_imu/info.rs
+@@ -609,12 +609,20 @@
+     let devices_root = Path::new("/sys/bus/iio/devices");
+     for entry in fs::read_dir(devices_root)? {
+         let path = entry?.path();
+-        if path == base || !path.join("trigger_now").exists() {
++        if path == base {
++            continue;
++        }
++        // Trigger devices don't expose scan_elements; sensors always do.
++        // Internal triggers (e.g. the MPU-6880's fifo trigger) don't expose trigger_now.
++        if path.join("scan_elements").is_dir() {
+             continue; // not a trigger device
+         }
+         let Ok(name) = read_trim(&path.join("name")) else {
+             continue;
+         };
++        if name.is_empty() {
++            continue;
++        }
+         let is_sibling = own_parent
+             .as_ref()
+             .and_then(|parent| {
+@@ -645,12 +653,24 @@
+             }
+         }
+     }
+-    read_trim(&base.join(format!("in_{prefix}_sampling_frequency_available")))
++    let prefixed: Vec<f64> = read_trim(&base.join(format!("in_{prefix}_sampling_frequency_available")))
+         .map(|v| {
+             v.split_whitespace()
+                 .filter_map(|s| s.parse().ok())
+                 .collect()
+         })
++        .unwrap_or_default();
++    if !prefixed.is_empty() {
++        return prefixed;
++    }
++    // Fall back to the device-level attribute (e.g. the MPU-6880 exposes
++    // only this one).
++    read_trim(&base.join("sampling_frequency_available"))
++        .map(|v| {
++            v.split_whitespace()
++                .filter_map(|s| s.parse().ok())
++                .collect()
++        })
+         .unwrap_or_default()
+ }
+ 
+@@ -682,8 +702,21 @@
+             if let Ok(actual) = read_trim(&path) {
+                 log::info!("Set device-level {attr} to {actual} Hz");
+             }
++            return;
+         }
+-        Err(e) => log::warn!("Failed to set {attr}: {e:?}"),
++        Err(_) => {
++            // Fall back to the device-level attribute (e.g. the
++            // MPU-6880 exposes only this one).
++            let dev_path = base.join("sampling_frequency");
++            match fs::write(&dev_path, rate.to_string()) {
++                Ok(_) => {
++                    if let Ok(actual) = read_trim(&dev_path) {
++                        log::info!("Set device-level sampling_frequency to {actual} Hz");
++                    }
++                }
++                Err(e) => log::warn!("Failed to set sampling_frequency: {e:?}"),
++            }
++        }
+     }
+ }
+ 
