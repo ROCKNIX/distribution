@@ -6,7 +6,9 @@ function place(window) {
     if (!window.normalWindow || !window.fullScreen) {
         return;
     }
-    const name = (window.resourceClass === "lowerdeck" || secondary.test(window.caption)) ? secondName : mainName;
+    const bottom = ["lowerdeck", "cornerstone", "rocknix-bottom-player", "rocknix-bottom-app"];
+    const titled = window.resourceClass !== "gamescope" && secondary.test(window.caption);
+    const name = (bottom.includes(window.resourceClass) || titled) ? secondName : mainName;
     const output = workspace.screens.find(screen => screen.name === name);
     if (output && window.output !== output) {
         workspace.sendClientToScreen(window, output);
