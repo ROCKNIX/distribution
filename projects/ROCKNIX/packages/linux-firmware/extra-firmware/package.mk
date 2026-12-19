@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="extra-firmware"
-PKG_VERSION="c7345cf08a5761988a280c1151ed418c496cf891"
-PKG_SHA256="228ed33eab434273520004166091628370a2413dd71d6be7c15e2450c45e6e8a"
+PKG_VERSION="8703322be52ab3ff8639d5ba593a202b31d089a2"
+PKG_SHA256="c15377d73151b986b26ea561c2204ac21dd2ab328818aa05716b5c3a28117b8d"
 PKG_LICENSE="proprietary"
 PKG_SITE="https://github.com/ROCKNIX/extra-firmware"
 PKG_URL="https://github.com/ROCKNIX/extra-firmware/archive/${PKG_VERSION}.tar.gz"
