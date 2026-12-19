@@ -1,0 +1,839 @@
+From a23886a1e4b5b62de30b20cf78740af99e360c67 Mon Sep 17 00:00:00 2001
+From: Qianhui Xu <xiaqinghuan@mail.ustc.edu.cn>
+Date: Sun, 29 Nov 2026 08:26:30 +0800
+Subject: [PATCH 7/9] hexagonrpcd: serve the overlay through the existing
+ mapped file type
+
+Flamingradian pointed out that the writable layer was implemented as a new
+file type (hexagonfs_overlay_ops) big enough to need its own file, and that
+this type had to be used for the whole filesystem because it was the only one
+that could write.
+
+Fill the gap in the existing hexagonfs_mapped_ops instead:
+
+* hexagonfs_mapped_ops gains write and fsync, operating on the fd it already
+  holds, and reports the file writable in stat() when opened O_RDWR;
+* hexagonfs_mapped_open() opens a file by absolute physical path through that
+  same type;
+* the writable overlay is then just a second physical location: copy the -R
+  file up into -O, open the overlay copy with hexagonfs_mapped_open(), and
+  serve reads of overlaid files the same way.  No separate file type.
+
+The overlay path/copy-up helpers move into hexagonfs.c, so overlay.c,
+overlay.h and hexagonfs_overlay.c are gone.  Behaviour is unchanged: the
+existing overlay test (copy-up, overlay-first read-back, rename, remove,
+-EPERM for -R-only files) still passes, the build is warning-free and the
+aarch64 cross build produces the same code paths.
+
+Signed-off-by: Qianhui Xu <xiaqinghuan@mail.ustc.edu.cn>
+---
+ hexagonrpcd/hexagonfs.c         | 191 +++++++++++++++++++++++++++++++-
+ hexagonrpcd/hexagonfs.h         |   5 +-
+ hexagonrpcd/hexagonfs_mapped.c  |  76 +++++++++++++
+ hexagonrpcd/hexagonfs_overlay.c | 164 ---------------------------
+ hexagonrpcd/meson.build         |   2 -
+ hexagonrpcd/overlay.c           | 174 -----------------------------
+ hexagonrpcd/overlay.h           |  32 ------
+ tests/meson.build               |   4 -
+ 8 files changed, 266 insertions(+), 382 deletions(-)
+ delete mode 100644 hexagonrpcd/hexagonfs_overlay.c
+ delete mode 100644 hexagonrpcd/overlay.c
+ delete mode 100644 hexagonrpcd/overlay.h
+
+diff --git a/hexagonrpcd/hexagonfs.c b/hexagonrpcd/hexagonfs.c
+index 369eebd..ce28257 100644
+--- a/hexagonrpcd/hexagonfs.c
++++ b/hexagonrpcd/hexagonfs.c
+@@ -31,7 +31,6 @@
+ #include <unistd.h>
+ 
+ #include "hexagonfs.h"
+-#include "overlay.h"
+ 
+ static char *copy_segment_and_advance(const char *path,
+ 				      bool *trailing_slash,
+@@ -116,9 +115,46 @@ static void destroy_file_descriptor(struct hexagonfs_fd *fd)
+ 	}
+ }
+ 
++/*
++ * Writable overlay for the HexagonFS.
++ *
++ * The DSP-visible tree served through -R is read-only, but the sensors PD
++ * opens its registry for writing.  The overlay is a real directory (-O) that
++ * mirrors the DSP-visible paths: the first write to a file copies the -R file
++ * into the overlay, and from then on the overlay version is what the DSP sees.
++ * Files are still served through the ordinary hexagonfs_mapped_ops type; the
++ * overlay only adds a second physical location and the copy-up step.
++ */
++static char *overlay_root;
++
++static const char *overlay_relative(const char *vpath)
++{
++	while (*vpath == '/')
++		vpath++;
++
++	return vpath;
++}
++
++static bool overlay_enabled(void)
++{
++	return overlay_root != NULL;
++}
++
+ int hexagonfs_set_overlay(const char *dir)
+ {
+-	return overlay_init(dir);
++	if (dir == NULL || dir[0] == '\0')
++		return -EINVAL;
++
++	overlay_root = realpath(dir, NULL);
++	if (overlay_root == NULL) {
++		if (mkdir(dir, 0755) < 0 && errno != EEXIST)
++			return -errno;
++		overlay_root = realpath(dir, NULL);
++		if (overlay_root == NULL)
++			return -errno;
++	}
++
++	return 0;
+ }
+ 
+ bool hexagonfs_overlay_enabled(void)
+@@ -126,6 +162,130 @@ bool hexagonfs_overlay_enabled(void)
+ 	return overlay_enabled();
+ }
+ 
++/* Map a DSP-visible path to the path below the overlay directory. */
++static int overlay_phys_path(const char *vpath, char *buf, size_t size)
++{
++	int ret;
++
++	if (!overlay_enabled())
++		return -ENOSYS;
++
++	ret = snprintf(buf, size, "%s/%s", overlay_root, overlay_relative(vpath));
++	if (ret < 0 || (size_t) ret >= size)
++		return -ENAMETOOLONG;
++
++	return 0;
++}
++
++/* Create all parent directories of an overlay path, like mkdir -p. */
++static int overlay_mkdir_parents(const char *vpath)
++{
++	char path[PATH_MAX];
++	char *slash;
++	int ret;
++
++	ret = overlay_phys_path(vpath, path, sizeof(path));
++	if (ret)
++		return ret;
++
++	for (slash = path; (slash = strchr(slash + 1, '/')); slash++) {
++		*slash = '\0';
++		if (mkdir(path, 0755) < 0 && errno != EEXIST) {
++			*slash = '/';
++			return -errno;
++		}
++		*slash = '/';
++	}
++
++	return 0;
++}
++
++static int overlay_open(const char *vpath, int flags, mode_t mode)
++{
++	char path[PATH_MAX];
++	int ret;
++
++	if (flags & (O_CREAT | O_WRONLY | O_RDWR)) {
++		ret = overlay_mkdir_parents(vpath);
++		if (ret)
++			return ret;
++	}
++
++	ret = overlay_phys_path(vpath, path, sizeof(path));
++	if (ret)
++		return ret;
++
++	ret = open(path, flags, mode);
++	if (ret < 0)
++		return -errno;
++
++	return ret;
++}
++
++static bool overlay_exists(const char *vpath)
++{
++	char path[PATH_MAX];
++
++	if (overlay_phys_path(vpath, path, sizeof(path)))
++		return false;
++
++	return access(path, F_OK) == 0;
++}
++
++static int overlay_stat(const char *vpath, struct stat *st)
++{
++	char path[PATH_MAX];
++	int ret;
++
++	ret = overlay_phys_path(vpath, path, sizeof(path));
++	if (ret)
++		return ret;
++
++	if (stat(path, st) < 0)
++		return -errno;
++
++	return 0;
++}
++
++static int overlay_remove(const char *vpath)
++{
++	char path[PATH_MAX];
++	int ret;
++
++	ret = overlay_phys_path(vpath, path, sizeof(path));
++	if (ret)
++		return ret;
++
++	if (unlink(path) < 0)
++		return -errno;
++
++	return 0;
++}
++
++static int overlay_rename(const char *from, const char *to)
++{
++	char from_path[PATH_MAX];
++	char to_path[PATH_MAX];
++	int ret;
++
++	ret = overlay_phys_path(from, from_path, sizeof(from_path));
++	if (ret)
++		return ret;
++
++	ret = overlay_mkdir_parents(to);
++	if (ret)
++		return ret;
++
++	ret = overlay_phys_path(to, to_path, sizeof(to_path));
++	if (ret)
++		return ret;
++
++	if (rename(from_path, to_path) < 0)
++		return -errno;
++
++	return 0;
++}
++
+ int hexagonfs_open_root(struct hexagonfs_fd **fds, struct hexagonfs_dirent *root)
+ {
+ 	struct hexagonfs_fd *fd;
+@@ -194,6 +354,23 @@ static void path_pop(char *path)
+ 		*slash = '\0';
+ }
+ 
++/*
++ * Open a file that lives in the overlay, served through the ordinary mapped
++ * file type.  Callers set the DSP-visible vpath and the parent directory.
++ */
++static int overlay_open_file(const char *vpath, int flags,
++			     struct hexagonfs_fd **out)
++{
++	char path[PATH_MAX];
++	int ret;
++
++	ret = overlay_phys_path(vpath, path, sizeof(path));
++	if (ret)
++		return ret;
++
++	return hexagonfs_mapped_open(path, flags, out);
++}
++
+ /*
+  * Files written by the DSP live in the overlay; if one of them is opened for
+  * reading, serve the overlay copy instead of the read-only tree.
+@@ -207,7 +384,7 @@ static int open_maybe_overlaid(struct hexagonfs_fd *dir, const char *vpath,
+ 
+ 	if (!expect_dir && overlay_enabled()
+ 	    && overlay_stat(vpath, &st) == 0 && S_ISREG(st.st_mode)) {
+-		ret = hexagonfs_overlay_open(vpath, O_RDONLY, out);
++		ret = overlay_open_file(vpath, O_RDONLY, out);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -378,10 +555,16 @@ int hexagonfs_openat_write(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = hexagonfs_overlay_open(vpath, O_RDWR | O_CREAT | flags, &fd);
++	ret = overlay_open_file(vpath, O_RDWR | O_CREAT | flags, &fd);
+ 	if (ret)
+ 		return ret;
+ 
++	fd->vpath = strdup(vpath);
++	if (fd->vpath == NULL) {
++		destroy_file_descriptor(fd);
++		return -ENOMEM;
++	}
++
+ 	fd->up = fds[dirfd];
+ 
+ 	ret = allocate_file_number(fds, fd);
+diff --git a/hexagonrpcd/hexagonfs.h b/hexagonrpcd/hexagonfs.h
+index 6d0c95a..6246fd7 100644
+--- a/hexagonrpcd/hexagonfs.h
++++ b/hexagonrpcd/hexagonfs.h
+@@ -95,7 +95,8 @@ int hexagonfs_remove(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ int hexagonfs_rename(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ 		     const char *from, const char *to);
+ 
+-int hexagonfs_overlay_open(const char *vpath, int flags,
+-			   struct hexagonfs_fd **out);
++/* Open a file by absolute physical path through the mapped file type. */
++int hexagonfs_mapped_open(const char *path, int flags,
++			  struct hexagonfs_fd **out);
+ 
+ #endif
+diff --git a/hexagonrpcd/hexagonfs_mapped.c b/hexagonrpcd/hexagonfs_mapped.c
+index dd0e451..bb17964 100644
+--- a/hexagonrpcd/hexagonfs_mapped.c
++++ b/hexagonrpcd/hexagonfs_mapped.c
+@@ -33,6 +33,7 @@
+ struct mapped_ctx {
+ 	int fd;
+ 	DIR *dir;
++	bool writable;
+ };
+ 
+ static void mapped_close(void *fd_data)
+@@ -179,6 +180,29 @@ static int mapped_seek(struct hexagonfs_fd *fd, off_t off, int whence)
+ 	return 0;
+ }
+ 
++static ssize_t mapped_write(struct hexagonfs_fd *fd, size_t size,
++			    const void *ptr)
++{
++	struct mapped_ctx *ctx = fd->data;
++	ssize_t ret;
++
++	ret = write(ctx->fd, ptr, size);
++	if (ret < 0)
++		return -errno;
++
++	return ret;
++}
++
++static int mapped_fsync(struct hexagonfs_fd *fd)
++{
++	struct mapped_ctx *ctx = fd->data;
++
++	if (fsync(ctx->fd) < 0)
++		return -errno;
++
++	return 0;
++}
++
+ static int mapped_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ {
+ 	struct mapped_ctx *ctx = fd->data;
+@@ -204,6 +228,8 @@ static int mapped_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ 			       | S_IROTH | S_IXOTH;
+ 	} else {
+ 		stats->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH;
++		if (ctx->writable)
++			stats->st_mode |= S_IWUSR;
+ 	}
+ 
+ 	stats->st_atim.tv_sec = phys.st_atim.tv_sec;
+@@ -322,14 +348,64 @@ static int mapped_sysfs_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ 	return 0;
+ }
+ 
++/*
++ * Open a file by absolute physical path, presenting it through the same
++ * mapped file type used for the read-only tree.  This is how the writable
++ * overlay is served: hexagonfs copies the file up into the overlay directory
++ * and then opens it here with O_RDWR instead of inventing a separate file
++ * type just for writing.
++ */
++int hexagonfs_mapped_open(const char *path, int flags,
++			  struct hexagonfs_fd **out)
++{
++	struct mapped_ctx *ctx;
++	struct hexagonfs_fd *fd;
++	int ret;
++
++	ctx = malloc(sizeof(struct mapped_ctx));
++	if (ctx == NULL)
++		return -ENOMEM;
++
++	fd = calloc(1, sizeof(struct hexagonfs_fd));
++	if (fd == NULL) {
++		free(ctx);
++		return -ENOMEM;
++	}
++
++	ctx->fd = open(path, flags, 0644);
++	if (ctx->fd == -1) {
++		ret = -errno;
++		goto err_free;
++	}
++
++	ctx->dir = NULL;
++	ctx->writable = (flags & (O_WRONLY | O_RDWR)) != 0;
++
++	fd->is_assigned = false;
++	fd->up = NULL;
++	fd->ops = &hexagonfs_mapped_ops;
++	fd->data = ctx;
++
++	*out = fd;
++
++	return 0;
++
++err_free:
++	free(fd);
++	free(ctx);
++	return ret;
++}
++
+ struct hexagonfs_file_ops hexagonfs_mapped_ops = {
+ 	.close = mapped_close,
+ 	.from_dirent = mapped_from_dirent,
+ 	.openat = mapped_openat,
+ 	.read = mapped_read,
+ 	.readdir = mapped_readdir,
++	.write = mapped_write,
+ 	.seek = mapped_seek,
+ 	.stat = mapped_stat,
++	.fsync = mapped_fsync,
+ };
+ 
+ struct hexagonfs_file_ops hexagonfs_mapped_or_empty_ops = {
+diff --git a/hexagonrpcd/hexagonfs_overlay.c b/hexagonrpcd/hexagonfs_overlay.c
+deleted file mode 100644
+index 2851b5a..0000000
+--- a/hexagonrpcd/hexagonfs_overlay.c
++++ /dev/null
+@@ -1,164 +0,0 @@
+-// SPDX-License-Identifier: GPL-3.0-or-later
+-/*
+- * HexagonFS file operations for files served from the writable overlay.
+- */
+-#include <errno.h>
+-#include <fcntl.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <sys/stat.h>
+-#include <sys/types.h>
+-#include <unistd.h>
+-
+-#include "hexagonfs.h"
+-#include "overlay.h"
+-
+-struct overlay_file {
+-	int fd;
+-};
+-
+-static void ovl_close(void *fd_data)
+-{
+-	struct overlay_file *file = fd_data;
+-
+-	close(file->fd);
+-	free(file);
+-}
+-
+-static ssize_t ovl_read(struct hexagonfs_fd *fd, size_t size, void *out)
+-{
+-	struct overlay_file *file = fd->data;
+-	ssize_t ret;
+-
+-	ret = read(file->fd, out, size);
+-	if (ret < 0)
+-		return -errno;
+-
+-	return ret;
+-}
+-
+-static ssize_t ovl_write(struct hexagonfs_fd *fd, size_t size,
+-			     const void *ptr)
+-{
+-	struct overlay_file *file = fd->data;
+-	const char *buf = ptr;
+-	size_t done = 0;
+-	ssize_t ret;
+-
+-	while (done < size) {
+-		ret = write(file->fd, buf + done, size - done);
+-		if (ret < 0)
+-			return -errno;
+-		done += ret;
+-	}
+-
+-	return done;
+-}
+-
+-static int ovl_seek(struct hexagonfs_fd *fd, off_t off, int whence)
+-{
+-	struct overlay_file *file = fd->data;
+-
+-	if (lseek(file->fd, off, whence) == (off_t) -1)
+-		return -errno;
+-
+-	return 0;
+-}
+-
+-static int ovl_stat(struct hexagonfs_fd *fd, struct stat *stats)
+-{
+-	struct overlay_file *file = fd->data;
+-	struct stat phys;
+-	int ret;
+-
+-	ret = fstat(file->fd, &phys);
+-	if (ret)
+-		return -errno;
+-
+-	stats->st_size = phys.st_size;
+-
+-	stats->st_dev = 0;
+-	stats->st_rdev = 0;
+-
+-	stats->st_ino = 0;
+-	stats->st_nlink = 0;
+-
+-	stats->st_mode = S_IFREG | S_IRUSR | S_IWUSR
+-		       | S_IRGRP | S_IROTH;
+-
+-	stats->st_atim.tv_sec = phys.st_atim.tv_sec;
+-	stats->st_atim.tv_nsec = phys.st_atim.tv_nsec;
+-	stats->st_ctim.tv_sec = phys.st_ctim.tv_sec;
+-	stats->st_ctim.tv_nsec = phys.st_ctim.tv_nsec;
+-	stats->st_mtim.tv_sec = phys.st_mtim.tv_sec;
+-	stats->st_mtim.tv_nsec = phys.st_mtim.tv_nsec;
+-
+-	return 0;
+-}
+-
+-static int ovl_fsync(struct hexagonfs_fd *fd)
+-{
+-	struct overlay_file *file = fd->data;
+-
+-	if (fsync(file->fd) < 0)
+-		return -errno;
+-
+-	return 0;
+-}
+-
+-struct hexagonfs_file_ops hexagonfs_overlay_ops = {
+-	.close = ovl_close,
+-	.read = ovl_read,
+-	.write = ovl_write,
+-	.seek = ovl_seek,
+-	.stat = ovl_stat,
+-	.fsync = ovl_fsync,
+-};
+-
+-int hexagonfs_overlay_open(const char *vpath, int flags,
+-			   struct hexagonfs_fd **out)
+-{
+-	struct hexagonfs_fd *fd;
+-	struct overlay_file *file;
+-	int ret;
+-
+-	fd = calloc(1, sizeof(struct hexagonfs_fd));
+-	if (fd == NULL)
+-		return -ENOMEM;
+-
+-	file = malloc(sizeof(struct overlay_file));
+-	if (file == NULL) {
+-		ret = -ENOMEM;
+-		goto err_free_fd;
+-	}
+-
+-	ret = overlay_open(vpath, flags, 0644);
+-	if (ret < 0)
+-		goto err_free_file;
+-
+-	file->fd = ret;
+-
+-	fd->is_assigned = false;
+-	fd->up = NULL;
+-	fd->vpath = strdup(vpath);
+-	if (fd->vpath == NULL) {
+-		ret = -ENOMEM;
+-		goto err_close;
+-	}
+-
+-	fd->ops = &hexagonfs_overlay_ops;
+-	fd->data = file;
+-
+-	*out = fd;
+-
+-	return 0;
+-
+-err_close:
+-	close(file->fd);
+-err_free_file:
+-	free(file);
+-err_free_fd:
+-	free(fd);
+-
+-	return ret;
+-}
+diff --git a/hexagonrpcd/meson.build b/hexagonrpcd/meson.build
+index f2ebfb5..11244ef 100644
+--- a/hexagonrpcd/meson.build
++++ b/hexagonrpcd/meson.build
+@@ -7,9 +7,7 @@ executable('hexagonrpcd',
+   'interface/apps_std.c',
+   'hexagonfs.c',
+   'hexagonfs_mapped.c',
+-  'hexagonfs_overlay.c',
+   'hexagonfs_plat_subtype_name.c',
+-  'overlay.c',
+   'hexagonfs_virt_dir.c',
+   'iobuffer.c',
+   'listener.c',
+diff --git a/hexagonrpcd/overlay.c b/hexagonrpcd/overlay.c
+deleted file mode 100644
+index 1e5a6e7..0000000
+--- a/hexagonrpcd/overlay.c
++++ /dev/null
+@@ -1,174 +0,0 @@
+-// SPDX-License-Identifier: GPL-3.0-or-later
+-/*
+- * Writable overlay for hexagonrpcd.
+- *
+- * Paths are addressed exactly like the DSP addresses them: relative to the
+- * root of the served tree, e.g. /persist/sensors/registry/sns_reg_version.
+- * The same relative path is used below the overlay directory.
+- */
+-#include <errno.h>
+-#include <fcntl.h>
+-#include <limits.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <sys/stat.h>
+-#include <sys/types.h>
+-#include <unistd.h>
+-
+-#include "overlay.h"
+-
+-static char *overlay_root;
+-
+-static const char *relative(const char *vpath)
+-{
+-	while (*vpath == '/')
+-		vpath++;
+-
+-	return vpath;
+-}
+-
+-int overlay_init(const char *dir)
+-{
+-	if (dir == NULL || dir[0] == '\0')
+-		return -EINVAL;
+-
+-	overlay_root = realpath(dir, NULL);
+-	if (overlay_root == NULL) {
+-		if (mkdir(dir, 0755) < 0 && errno != EEXIST)
+-			return -errno;
+-		overlay_root = realpath(dir, NULL);
+-		if (overlay_root == NULL)
+-			return -errno;
+-	}
+-
+-	return 0;
+-}
+-
+-bool overlay_enabled(void)
+-{
+-	return overlay_root != NULL;
+-}
+-
+-int overlay_phys_path(const char *vpath, char *buf, size_t size)
+-{
+-	int ret;
+-
+-	if (!overlay_enabled())
+-		return -ENOSYS;
+-
+-	ret = snprintf(buf, size, "%s/%s", overlay_root, relative(vpath));
+-	if (ret < 0 || (size_t) ret >= size)
+-		return -ENAMETOOLONG;
+-
+-	return 0;
+-}
+-
+-/* Create all parent directories of an overlay path, like mkdir -p. */
+-static int mkdir_parents(const char *vpath)
+-{
+-	char path[PATH_MAX];
+-	char *slash;
+-	int ret;
+-
+-	ret = overlay_phys_path(vpath, path, sizeof(path));
+-	if (ret)
+-		return ret;
+-
+-	for (slash = path; (slash = strchr(slash + 1, '/')); slash++) {
+-		*slash = '\0';
+-		if (mkdir(path, 0755) < 0 && errno != EEXIST) {
+-			*slash = '/';
+-			return -errno;
+-		}
+-		*slash = '/';
+-	}
+-
+-	return 0;
+-}
+-
+-int overlay_open(const char *vpath, int flags, mode_t mode)
+-{
+-	char path[PATH_MAX];
+-	int ret;
+-
+-	if (flags & (O_CREAT | O_WRONLY | O_RDWR)) {
+-		ret = mkdir_parents(vpath);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	ret = overlay_phys_path(vpath, path, sizeof(path));
+-	if (ret)
+-		return ret;
+-
+-	ret = open(path, flags, mode);
+-	if (ret < 0)
+-		return -errno;
+-
+-	return ret;
+-}
+-
+-bool overlay_exists(const char *vpath)
+-{
+-	char path[PATH_MAX];
+-
+-	if (overlay_phys_path(vpath, path, sizeof(path)))
+-		return false;
+-
+-	return access(path, F_OK) == 0;
+-}
+-
+-int overlay_stat(const char *vpath, struct stat *st)
+-{
+-	char path[PATH_MAX];
+-	int ret;
+-
+-	ret = overlay_phys_path(vpath, path, sizeof(path));
+-	if (ret)
+-		return ret;
+-
+-	if (stat(path, st) < 0)
+-		return -errno;
+-
+-	return 0;
+-}
+-
+-int overlay_remove(const char *vpath)
+-{
+-	char path[PATH_MAX];
+-	int ret;
+-
+-	ret = overlay_phys_path(vpath, path, sizeof(path));
+-	if (ret)
+-		return ret;
+-
+-	if (unlink(path) < 0)
+-		return -errno;
+-
+-	return 0;
+-}
+-
+-int overlay_rename(const char *from, const char *to)
+-{
+-	char from_path[PATH_MAX];
+-	char to_path[PATH_MAX];
+-	int ret;
+-
+-	ret = overlay_phys_path(from, from_path, sizeof(from_path));
+-	if (ret)
+-		return ret;
+-
+-	ret = mkdir_parents(to);
+-	if (ret)
+-		return ret;
+-
+-	ret = overlay_phys_path(to, to_path, sizeof(to_path));
+-	if (ret)
+-		return ret;
+-
+-	if (rename(from_path, to_path) < 0)
+-		return -errno;
+-
+-	return 0;
+-}
+diff --git a/hexagonrpcd/overlay.h b/hexagonrpcd/overlay.h
+deleted file mode 100644
+index ae5b2b4..0000000
+--- a/hexagonrpcd/overlay.h
++++ /dev/null
+@@ -1,32 +0,0 @@
+-/* SPDX-License-Identifier: GPL-3.0-or-later */
+-#ifndef OVERLAY_H
+-#define OVERLAY_H
+-
+-#include <stdbool.h>
+-#include <stddef.h>
+-#include <sys/stat.h>
+-#include <sys/types.h>
+-
+-/*
+- * Writable overlay for the HexagonFS.
+- *
+- * The DSP-visible tree served through -R is read-only, but the sensors PD
+- * opens its registry for writing.  The overlay is a real directory (given by
+- * -O) that mirrors the DSP-visible paths: the first write to a file copies
+- * the -R file into the overlay, and from then on the overlay version is what
+- * the DSP sees.
+- */
+-int overlay_init(const char *dir);
+-bool overlay_enabled(void);
+-
+-/* Map a DSP-visible path to the path below the overlay directory. */
+-int overlay_phys_path(const char *vpath, char *buf, size_t size);
+-
+-int overlay_open(const char *vpath, int flags, mode_t mode);
+-bool overlay_exists(const char *vpath);
+-int overlay_stat(const char *vpath, struct stat *st);
+-
+-int overlay_remove(const char *vpath);
+-int overlay_rename(const char *from, const char *to);
+-
+-#endif /* OVERLAY_H */
+diff --git a/tests/meson.build b/tests/meson.build
+index b30796b..a3de79e 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -20,8 +20,6 @@ test_hexagonfs = executable('test_hexagonfs',
+   'test_hexagonfs.c',
+   '../hexagonrpcd/hexagonfs.c',
+   '../hexagonrpcd/hexagonfs_mapped.c',
+-  '../hexagonrpcd/hexagonfs_overlay.c',
+-  '../hexagonrpcd/overlay.c',
+   c_args : cflags,
+   include_directories : include,
+ )
+@@ -30,8 +28,6 @@ test_overlay = executable('test_overlay',
+   'test_overlay.c',
+   '../hexagonrpcd/hexagonfs.c',
+   '../hexagonrpcd/hexagonfs_mapped.c',
+-  '../hexagonrpcd/hexagonfs_overlay.c',
+-  '../hexagonrpcd/overlay.c',
+   c_args : cflags,
+   include_directories : include,
+ )

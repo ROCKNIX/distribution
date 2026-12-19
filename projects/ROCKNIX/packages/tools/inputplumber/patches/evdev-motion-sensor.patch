@@ -1,0 +1,286 @@
+diff --git a/src/input/manager.rs b/src/input/manager.rs
+index 2c55128..f6b4a1b 100644
+--- a/src/input/manager.rs
++++ b/src/input/manager.rs
+@@ -63,6 +63,7 @@ const VIRT_DEVICE_WHITELIST: &[&str] = &[
+     "Sunshine gamepad (virtual) motion sensors",
+     "Sunshine Nintendo (virtual) pad",
+     "MSI WMI hotkeys",
++    "Qualcomm Sensor Hub Motion Sensors",
+ ];
+ 
+ #[derive(Error, Debug)]
+diff --git a/src/input/source/evdev.rs b/src/input/source/evdev.rs
+index 2db1cad..fc30e28 100644
+--- a/src/input/source/evdev.rs
++++ b/src/input/source/evdev.rs
+@@ -1,12 +1,14 @@
+ pub mod blocked;
+ pub mod gamepad;
+ pub mod keyboard;
++pub mod motion;
+ pub mod touchscreen;
+ 
+ use std::{collections::HashMap, error::Error, time::Duration};
+ 
+ use evdev::{Device, EventType};
+ use keyboard::KeyboardEventDevice;
++use motion::MotionEventDevice;
+ use touchscreen::TouchscreenEventDevice;
+ 
+ use crate::{
+@@ -32,6 +34,7 @@ enum DriverType {
+     Gamepad,
+     Touchscreen,
+     Keyboard,
++    Motion,
+ }
+ 
+ /// [EventDevice] represents an input device using the input event subsystem.
+@@ -41,6 +44,7 @@ pub enum EventDevice {
+     Gamepad(SourceDriver<GamepadEventDevice>),
+     Touchscreen(SourceDriver<TouchscreenEventDevice>),
+     Keyboard(SourceDriver<KeyboardEventDevice>),
++    Motion(SourceDriver<MotionEventDevice>),
+ }
+ 
+ impl SourceDeviceCompatible for EventDevice {
+@@ -50,6 +54,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.info_ref(),
+             EventDevice::Touchscreen(source_driver) => source_driver.info_ref(),
+             EventDevice::Keyboard(source_driver) => source_driver.info_ref(),
++            EventDevice::Motion(source_driver) => source_driver.info_ref(),
+         }
+     }
+ 
+@@ -59,6 +64,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.get_id(),
+             EventDevice::Touchscreen(source_driver) => source_driver.get_id(),
+             EventDevice::Keyboard(source_driver) => source_driver.get_id(),
++            EventDevice::Motion(source_driver) => source_driver.get_id(),
+         }
+     }
+ 
+@@ -68,6 +74,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.client(),
+             EventDevice::Touchscreen(source_driver) => source_driver.client(),
+             EventDevice::Keyboard(source_driver) => source_driver.client(),
++            EventDevice::Motion(source_driver) => source_driver.client(),
+         }
+     }
+ 
+@@ -77,6 +84,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.run().await,
+             EventDevice::Touchscreen(source_driver) => source_driver.run().await,
+             EventDevice::Keyboard(source_driver) => source_driver.run().await,
++            EventDevice::Motion(source_driver) => source_driver.run().await,
+         }
+     }
+ 
+@@ -86,6 +94,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.get_capabilities(),
+             EventDevice::Touchscreen(source_driver) => source_driver.get_capabilities(),
+             EventDevice::Keyboard(source_driver) => source_driver.get_capabilities(),
++            EventDevice::Motion(source_driver) => source_driver.get_capabilities(),
+         }
+     }
+ 
+@@ -95,6 +104,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.get_output_capabilities(),
+             EventDevice::Touchscreen(source_driver) => source_driver.get_output_capabilities(),
+             EventDevice::Keyboard(source_driver) => source_driver.get_output_capabilities(),
++            EventDevice::Motion(source_driver) => source_driver.get_output_capabilities(),
+         }
+     }
+ 
+@@ -104,6 +114,7 @@ impl SourceDeviceCompatible for EventDevice {
+             EventDevice::Gamepad(source_driver) => source_driver.get_device_path(),
+             EventDevice::Touchscreen(source_driver) => source_driver.get_device_path(),
+             EventDevice::Keyboard(source_driver) => source_driver.get_device_path(),
++            EventDevice::Motion(source_driver) => source_driver.get_device_path(),
+         }
+     }
+ }
+@@ -166,6 +177,12 @@ impl EventDevice {
+                     SourceDriver::new(composite_device, device, device_info.into(), conf);
+                 Ok(Self::Keyboard(source_device))
+             }
++            DriverType::Motion => {
++                let device = MotionEventDevice::new(device_info.clone(), &conf)?;
++                let source_device =
++                    SourceDriver::new(composite_device, device, device_info.into(), conf);
++                Ok(Self::Motion(source_device))
++            }
+         }
+     }
+ 
+@@ -179,6 +196,9 @@ impl EventDevice {
+         }
+ 
+         let properties = device.get_properties();
++        if properties.contains_key("ID_INPUT_ACCELEROMETER") {
++            return DriverType::Motion;
++        }
+         if properties.contains_key("ID_INPUT_TOUCHSCREEN") {
+             return DriverType::Touchscreen;
+         }
+diff --git a/src/input/source/evdev/motion.rs b/src/input/source/evdev/motion.rs
+new file mode 100644
+index 0000000..ba36808
+--- /dev/null
++++ b/src/input/source/evdev/motion.rs
+@@ -0,0 +1,154 @@
++use std::os::fd::AsFd;
++use std::{error::Error, fmt::Debug};
++
++use evdev::{AbsoluteAxisCode, Device, EventType};
++use nix::fcntl::{FcntlArg, OFlag};
++
++use crate::{
++    config,
++    input::{
++        capability::{Capability, Source},
++        event::{native::NativeEvent, value::InputValue},
++        source::{InputError, SourceInputDevice, SourceOutputDevice},
++    },
++    udev::device::UdevDevice,
++};
++
++const STANDARD_GRAVITY: f64 = 9.80665;
++
++/// Source device implementation for evdev motion sensors, i.e. devices with
++/// the INPUT_PROP_ACCELEROMETER property. They report acceleration on
++/// ABS_X/Y/Z and angular velocity on ABS_RX/RY/RZ, with the axis resolution
++/// giving the number of units per g and per degree per second.
++pub struct MotionEventDevice {
++    device: Device,
++    matrix: [[f64; 3]; 3],
++    accel_scale: f64,
++    gyro_scale: f64,
++    accel: [f64; 3],
++    gyro: [f64; 3],
++    accel_changed: bool,
++    gyro_changed: bool,
++}
++
++impl MotionEventDevice {
++    /// Create a new [MotionEventDevice] source device from the given udev info
++    pub fn new(
++        device_info: UdevDevice,
++        conf: &Option<config::SourceDevice>,
++    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let path = device_info.devnode();
++        log::debug!("Opening device at: {}", path);
++        let mut device = Device::open(path.clone())?;
++        device.grab()?;
++
++        let fd = device.as_fd();
++        nix::fcntl::fcntl(fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
++
++        let mut accel_res = 0;
++        let mut gyro_res = 0;
++        for (axis, info) in device.get_absinfo()? {
++            match axis {
++                AbsoluteAxisCode::ABS_X => accel_res = info.resolution(),
++                AbsoluteAxisCode::ABS_RX => gyro_res = info.resolution(),
++                _ => (),
++            }
++        }
++        if accel_res <= 0 || gyro_res <= 0 {
++            return Err(format!("motion sensor {path} does not report its axis resolution").into());
++        }
++
++        let matrix = conf
++            .as_ref()
++            .and_then(|c| c.config.as_ref())
++            .and_then(|c| c.imu.as_ref())
++            .and_then(|c| c.mount_matrix.as_ref())
++            .map(|m| [m.x, m.y, m.z])
++            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
++
++        Ok(Self {
++            device,
++            matrix,
++            accel_scale: STANDARD_GRAVITY / accel_res as f64,
++            gyro_scale: 1.0_f64.to_radians() / gyro_res as f64,
++            accel: [0.0; 3],
++            gyro: [0.0; 3],
++            accel_changed: false,
++            gyro_changed: false,
++        })
++    }
++
++    /// Rotate the given sensor value by the mount matrix
++    fn rotate(&self, v: [f64; 3]) -> InputValue {
++        let m = &self.matrix;
++        InputValue::Vector3 {
++            x: Some(m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2]),
++            y: Some(m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2]),
++            z: Some(m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]),
++        }
++    }
++}
++
++impl SourceInputDevice for MotionEventDevice {
++    fn poll(&mut self) -> Result<Vec<NativeEvent>, InputError> {
++        let mut native_events = vec![];
++
++        let events: Vec<_> = match self.device.fetch_events() {
++            Ok(events) => events.collect(),
++            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(native_events),
++            Err(err) => return Err(format!("Failed to fetch events: {err:?}").into()),
++        };
++
++        for event in events {
++            if event.event_type() == EventType::ABSOLUTE {
++                let value = event.value() as f64;
++                match event.code() {
++                    code @ 0..=2 => {
++                        self.accel[code as usize] = value * self.accel_scale;
++                        self.accel_changed = true;
++                    }
++                    code @ 3..=5 => {
++                        self.gyro[code as usize - 3] = value * self.gyro_scale;
++                        self.gyro_changed = true;
++                    }
++                    _ => (),
++                }
++                continue;
++            }
++            if event.event_type() != EventType::SYNCHRONIZATION {
++                continue;
++            }
++            if self.accel_changed {
++                self.accel_changed = false;
++                native_events.push(NativeEvent::new(
++                    Capability::Accelerometer(Source::Center),
++                    self.rotate(self.accel),
++                ));
++            }
++            if self.gyro_changed {
++                self.gyro_changed = false;
++                native_events.push(NativeEvent::new(
++                    Capability::Gyroscope(Source::Center),
++                    self.rotate(self.gyro),
++                ));
++            }
++        }
++
++        Ok(native_events)
++    }
++
++    fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
++        Ok(vec![
++            Capability::Accelerometer(Source::Center),
++            Capability::Gyroscope(Source::Center),
++        ])
++    }
++}
++
++impl SourceOutputDevice for MotionEventDevice {}
++
++impl Debug for MotionEventDevice {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("MotionEventDevice").finish()
++    }
++}
