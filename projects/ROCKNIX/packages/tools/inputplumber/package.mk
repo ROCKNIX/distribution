@@ -51,6 +51,7 @@ make_target() {
 makeinstall_target() {
   mkdir -p ${INSTALL}/usr/bin
   cp ${PKG_BUILD}/.${TARGET_NAME}/target/${TARGET_NAME}/release/inputplumber ${INSTALL}/usr/bin/
+  install -m 0755 ${PKG_DIR}/scripts/rocknix-motion ${INSTALL}/usr/bin/
 
   mkdir -p ${INSTALL}/usr
   rsync -ar ${PKG_BUILD}/rootfs/usr/ ${INSTALL}/usr/
@@ -61,4 +62,6 @@ makeinstall_target() {
 
 post_install() {
   enable_service inputplumber.service
+  enable_service rocknix-motion.service
+  enable_service rocknix-motion-sleep.service
 }

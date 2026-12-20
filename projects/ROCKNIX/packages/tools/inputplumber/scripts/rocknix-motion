@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2026-present ROCKNIX (https://github.com/ROCKNIX)
+
+# An open Sensor Core stream keeps the sensor DSP awake, so InputPlumber's SSC
+# source streams only while its motion events are unfiltered.
+#   rocknix-motion on|off          a game starts or stops (rocknix-motion.service)
+#   rocknix-motion suspend|resume  across sleep (rocknix-motion-sleep.service)
+
+BUS=org.shadowblip.InputPlumber
+IFACE=org.shadowblip.Input.CompositeDevice
+STATE=/run/rocknix-motion
+
+apply() {
+  for path in $(busctl --list tree ${BUS} 2>/dev/null | grep -E '/CompositeDevice[0-9]+$'); do
+    able=$(busctl --json=short get-property ${BUS} ${path} ${IFACE} FilterableEvents) || continue
+    filtered=$(busctl --json=short get-property ${BUS} ${path} ${IFACE} FilteredEvents) || continue
+    args=$(jq -nr --argjson able "${able}" --argjson f "${filtered}" --argjson on "$1" '
+      ["Accelerometer:Center", "Gyroscope:Center"] as $m
+      | [$able.data | to_entries[]
+         | select((.key | startswith("fastrpc://")) and (.value | index($m[0]) != null)) | .key] as $ssc
+      | select($ssc | length > 0)
+      | [(($ssc | map({(.): []}) | add) + $f.data) | to_entries[]
+         | .key as $k | .value as $v
+         | {key: $k, value: (if ($ssc | index($k)) != null then ($v - $m) + (if $on then [] else $m end) else $v end)}]
+      | "\(length) " + (map("\(.key) \(.value | length) \(.value | join(" "))") | join(" "))')
+    [ -n "${args}" ] && busctl set-property ${BUS} ${path} ${IFACE} FilteredEvents 'a{sas}' ${args}
+  done
+}
+
+mkdir -p ${STATE}
+case "$1" in
+  on|off)
+    echo "$1" >${STATE}/wanted
+    [ -e ${STATE}/asleep ] || apply $([ "$1" = "on" ] && echo true || echo false)
+    ;;
+  suspend)
+    touch ${STATE}/asleep
+    apply false
+    ;;
+  resume)
+    rm -f ${STATE}/asleep
+    apply $([ "$(cat ${STATE}/wanted 2>/dev/null)" = "on" ] && echo true || echo false)
+    ;;
+  *)
+    echo "usage: rocknix-motion on|off|suspend|resume" >&2
+    exit 2
+    ;;
+esac
