@@ -12,6 +12,7 @@ post_makeinstall_target() {
 
   mkdir -p ${INSTALL}/etc/iwd
   case "${DEVICE}" in
+    SM7675) cp -P ${PKG_DIR}/sources/main.conf.sm7675 ${INSTALL}/etc/iwd/main.conf ;;
     *)      cp -P ${PKG_DIR}/sources/main.conf        ${INSTALL}/etc/iwd/main.conf ;;
   esac
 
