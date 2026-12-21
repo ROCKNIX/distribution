@@ -1,0 +1,460 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: present: no GPU wait on repeated frames, worker overlap, swapchain resize
+
+diff --git a/src/citra_libretro/libretro_vk.h b/src/citra_libretro/libretro_vk.h
+index d8a4f07..1c475e1 100644
+--- a/src/citra_libretro/libretro_vk.h
++++ b/src/citra_libretro/libretro_vk.h
+@@ -117,11 +117,19 @@ public:
+ 
+     /// This is called to notify the rendering backend of a surface change
+     void NotifySurfaceChanged();
++    /// The GammaOS renderer's swapchain resize: the output texture follows each frame here.
++    void NotifySurfaceResized() {}
+ 
+     [[nodiscard]] vk::RenderPass Renderpass() const noexcept {
+         return present_renderpass;
+     }
+ 
++    /// The GammaOS renderer skips the clear when the first screen covers the frame; the
++    /// output pass here always clears, which is right for every layout.
++    [[nodiscard]] vk::RenderPass RenderpassNoClear() const noexcept {
++        return present_renderpass;
++    }
++
+     u32 ImageCount() const noexcept {
+         return static_cast<u32>(frame_pool.size());
+     }
+diff --git a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
+index 422dd07..4c41d2c 100644
+--- a/src/core/perf_stats.cpp
++++ b/src/core/perf_stats.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <sys/system_properties.h>
+ #include <algorithm>
+ #include <chrono>
+ #include <iterator>
+@@ -15,6 +16,7 @@
+ #include "common/settings.h"
+ #include "core/core_timing.h"
+ #include "core/perf_stats.h"
++#include "core/core.h"
+ #include "video_core/gpu.h"
+ 
+ using namespace std::chrono_literals;
+@@ -31,7 +33,18 @@ namespace Core {
+ 
+ bool PerfStats::game_frames_updated = true;
+ 
+-PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
++// GammaOS: the HLE SVC/IPC/GPU time split costs two clock reads per system call, and on
++// kernels where the clock is a real syscall (the RP Duo Lite's arm64 erratum workaround) that
++// was about 5% of the emulation thread in busy games. Only measured when asked for
++// (persist.gammaos.azahar_nano.hle_timing=1); otherwise those three times read 0.
++static bool DetailedTimingEnabled() {
++    char v[PROP_VALUE_MAX] = {};
++    __system_property_get("persist.gammaos.azahar_nano.hle_timing", v);
++    return v[0] == '1';
++}
++
++PerfStats::PerfStats(u64 title_id)
++    : title_id(title_id), detailed_timing(DetailedTimingEnabled()) {}
+ 
+ PerfStats::~PerfStats() {
+     if (!Settings::values.record_frame_times || title_id == 0) {
+@@ -51,26 +64,32 @@ PerfStats::~PerfStats() {
+ }
+ 
+ void PerfStats::BeginSVCProcessing() {
++    if (!detailed_timing) return;
+     start_svc_time = Clock::now();
+ }
+ 
+ void PerfStats::EndSVCProcessing() {
++    if (!detailed_timing) return;
+     accumulated_svc_time += (Clock::now() - start_svc_time);
+ }
+ 
+ void PerfStats::BeginIPCProcessing() {
++    if (!detailed_timing) return;
+     start_ipc_time = Clock::now();
+ }
+ 
+ void PerfStats::EndIPCProcessing() {
++    if (!detailed_timing) return;
+     accumulated_ipc_time += (Clock::now() - start_ipc_time);
+ }
+ 
+ void PerfStats::BeginGPUProcessing() {
++    if (!detailed_timing) return;
+     start_gpu_time = Clock::now();
+ }
+ 
+ void PerfStats::EndGPUProcessing() {
++    if (!detailed_timing) return;
+     accumulated_gpu_time += (Clock::now() - start_gpu_time);
+ }
+ 
+diff --git a/src/core/perf_stats.h b/src/core/perf_stats.h
+index 40d3ee3..4be8454 100644
+--- a/src/core/perf_stats.h
++++ b/src/core/perf_stats.h
+@@ -135,6 +135,8 @@ private:
+ 
+     /// Title ID for the game that is running. 0 if there is no game running yet
+     u64 title_id{0};
++    /// GammaOS: time the HLE SVC/IPC/GPU split (persist.gammaos.azahar_nano.hle_timing).
++    bool detailed_timing{false};
+     /// Current index for writing to the perf_history array
+     std::size_t current_index{0};
+     /// Stores an hour of historical frametime data useful for processing and tracking performance
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 8097ff7..78d5fb5 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -131,6 +131,14 @@ void RasterizerCache<T>::TickFrame() {
+     }
+ }
+ 
++template <class T>
++bool RasterizerCache<T>::TickFrameNeedsIdleWorker() const {
++    return filter != Settings::values.texture_filter.GetValue() ||
++           resolution_scale_factor != renderer.GetResolutionScaleFactor() ||
++           use_custom_textures != Settings::values.custom_textures.GetValue() ||
++           use_custom_textures;
++}
++
+ template <class T>
+ void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
+     sentenced.push_back({
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index bfdf568..6ae7358 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -85,6 +85,12 @@ public:
+     /// Notify the cache that a new frame has been queued
+     void TickFrame();
+ 
++
++    /// GammaOS: true when the next TickFrame may drop every surface or upload custom textures,
++    /// which needs the worker thread idle. Plain garbage collection does not: it only deletes
++    /// surfaces whose last use the GPU has already completed.
++    bool TickFrameNeedsIdleWorker() const;
++
+     /// Perform hardware accelerated texture copy according to the provided configuration
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config);
+ 
+diff --git a/src/video_core/renderer_base.h b/src/video_core/renderer_base.h
+index 48d25f4..f1e925b 100644
+--- a/src/video_core/renderer_base.h
++++ b/src/video_core/renderer_base.h
+@@ -63,6 +63,8 @@ public:
+     /// This is called to notify the rendering backend of a surface change
+     // if second == true then it is the second screen
+     virtual void NotifySurfaceChanged(bool second) {}
++    /// The same surface changed size: rebuild the swapchain at its new size.
++    virtual void NotifySurfaceResized(bool second) {}
+ 
+     /// Returns the resolution scale factor relative to the native 3DS screen resolution
+     u32 GetResolutionScaleFactor();
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index a306683..8aea086 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -196,8 +196,34 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout&
+ 
+     renderpass_cache.EndRendering();
+     renderpass_cache.FlushPendingClears();
++    // GammaOS: the first screen is drawn at full opacity (blend constant alpha 1), so when its
++    // rectangle covers the whole frame the clear is overwritten everywhere: skip it (the second
++    // display's 1280x960 frame is fully covered by the bottom screen, ~5 MB of writes per frame).
++    // A screen drawn first at full opacity: the first in draw order, or the second when the first
++    // is disabled and the second's opacity is 1.
++    const bool swap = Settings::values.swap_screen.GetValue();
++    const auto covers = [&](const Common::Rectangle<u32>& r) {
++        return r.left == 0 && r.top == 0 && r.right >= layout.width && r.bottom >= layout.height;
++    };
++    // Draw order (DrawScreens): without swap, top (opacity 1) then bottom (bottom_opacity);
++    // with swap, bottom (opacity 1) then top (top_opacity).
++    bool covered = false;
++    if (!swap) {
++        if (layout.top_screen_enabled) {
++            covered = covers(layout.top_screen);
++        } else if (layout.bottom_screen_enabled) {
++            covered = layout.bottom_opacity >= 1.0f && covers(layout.bottom_screen);
++        }
++    } else {
++        if (layout.bottom_screen_enabled) {
++            covered = covers(layout.bottom_screen);
++        } else if (layout.top_screen_enabled) {
++            covered = layout.top_opacity >= 1.0f && covers(layout.top_screen);
++        }
++    }
+     scheduler.Record([this, layout, frame, present_set,
+-                      renderpass = main_present_window.Renderpass(),
++                      renderpass = covered ? main_present_window.RenderpassNoClear()
++                                           : main_present_window.Renderpass(),
+                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
+         const vk::Viewport viewport = {
+             .x = 0.0f,
+@@ -1518,6 +1544,16 @@ bool RendererVulkan::TryRenderScreenshotWithHostMemory() {
+     return true;
+ }
+ 
++void RendererVulkan::NotifySurfaceResized(bool is_second_window) {
++    if (is_second_window) {
++        if (secondary_present_window_ptr) {
++            secondary_present_window_ptr->NotifySurfaceResized();
++        }
++    } else {
++        main_present_window.NotifySurfaceResized();
++    }
++}
++
+ void RendererVulkan::NotifySurfaceChanged(bool is_second_window) {
+     if (is_second_window) {
+         if (secondary_present_window_ptr) {
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.h b/src/video_core/renderer_vulkan/renderer_vulkan.h
+index 4c8cd85..1d47988 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.h
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.h
+@@ -79,6 +79,7 @@ public:
+     }
+ 
+     void NotifySurfaceChanged(bool second) override;
++    void NotifySurfaceResized(bool second) override;
+ 
+     void SwapBuffers() override;
+     void TryPresent(int timeout_ms, bool is_secondary) override {}
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.cpp b/src/video_core/renderer_vulkan/vk_present_window.cpp
+index 33e987f..8cd6f36 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.cpp
++++ b/src/video_core/renderer_vulkan/vk_present_window.cpp
+@@ -105,6 +105,7 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+       swapchain{instance, emu_window.GetFramebufferLayout().width,
+                 emu_window.GetFramebufferLayout().height, surface, low_refresh_rate_},
+       graphics_queue{instance.GetGraphicsQueue()}, present_renderpass{CreateRenderpass()},
++      present_renderpass_no_clear{CreateRenderpass(vk::AttachmentLoadOp::eDontCare)},
+       vsync_enabled{Settings::values.use_vsync.GetValue()},
+       blit_supported{
+           CanBlitToSwapchain(instance.GetPhysicalDevice(), swapchain.GetSurfaceFormat().format)},
+@@ -164,6 +165,7 @@ PresentWindow::~PresentWindow() {
+     }
+     device.destroyCommandPool(command_pool);
+     device.destroyRenderPass(present_renderpass);
++    device.destroyRenderPass(present_renderpass_no_clear);
+     for (auto& frame : swap_chain) {
+         device.destroyImageView(frame.image_view);
+         device.destroyFramebuffer(frame.framebuffer);
+@@ -512,7 +514,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+     swapchain.Present();
+ }
+ 
+-vk::RenderPass PresentWindow::CreateRenderpass() {
++vk::RenderPass PresentWindow::CreateRenderpass(vk::AttachmentLoadOp load_op) {
+     const vk::AttachmentReference color_ref = {
+         .attachment = 0,
+         .layout = vk::ImageLayout::eGeneral,
+@@ -530,7 +532,7 @@ vk::RenderPass PresentWindow::CreateRenderpass() {
+ 
+     const vk::AttachmentDescription color_attachment = {
+         .format = swapchain.GetSurfaceFormat().format,
+-        .loadOp = vk::AttachmentLoadOp::eClear,
++        .loadOp = load_op,
+         .storeOp = vk::AttachmentStoreOp::eStore,
+         .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+         .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.h b/src/video_core/renderer_vulkan/vk_present_window.h
+index 9ef396b..aad6627 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.h
++++ b/src/video_core/renderer_vulkan/vk_present_window.h
+@@ -54,11 +54,21 @@ public:
+ 
+     /// This is called to notify the rendering backend of a surface change
+     void NotifySurfaceChanged();
++    /// The surface kept its handle but changed size: rebuild the swapchain at the next copy.
++    void NotifySurfaceResized() {
++        resize_tries = 0;
++        resize_pending = true;
++    }
+ 
+     [[nodiscard]] vk::RenderPass Renderpass() const noexcept {
+         return present_renderpass;
+     }
+ 
++    /// GammaOS: same pass without the clear, for frames the first screen covers completely.
++    [[nodiscard]] vk::RenderPass RenderpassNoClear() const noexcept {
++        return present_renderpass_no_clear;
++    }
++
+     u32 ImageCount() const noexcept {
+         return swapchain.GetImageCount();
+     }
+@@ -72,7 +82,7 @@ private:
+ 
+     void CopyToSwapchain(Frame* frame);
+ 
+-    vk::RenderPass CreateRenderpass();
++    vk::RenderPass CreateRenderpass(vk::AttachmentLoadOp load_op = vk::AttachmentLoadOp::eClear);
+ 
+ private:
+     Frontend::EmuWindow& emu_window;
+@@ -85,6 +95,7 @@ private:
+     vk::CommandPool command_pool;
+     vk::Queue graphics_queue;
+     vk::RenderPass present_renderpass;
++    vk::RenderPass present_renderpass_no_clear;
+     std::vector<Frame> swap_chain;
+     std::queue<Frame*> free_queue;
+     std::queue<Frame*> present_queue;
+@@ -93,6 +104,8 @@ private:
+     std::condition_variable_any frame_cv;
+     std::mutex swapchain_mutex;
+     std::mutex recreate_surface_mutex;
++    std::atomic<bool> resize_pending{false};
++    std::atomic<u32> resize_tries{0};
+     std::mutex queue_mutex;
+     std::mutex free_mutex;
+     std::jthread present_thread;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ea699e2..a0588cf 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -200,7 +200,25 @@ void RasterizerVulkan::TickFrame() {
+     if (budget_held_since.size() > 4096) {
+         budget_held_since.clear();
+     }
+-    scheduler.WaitWorker();
++    // GammaOS: draining the worker at every frame kept the emulation thread from building the
++    // next frame while the worker recorded this one (Mario Kart 7 and SM3DL levels ran 5-8%
++    // faster without it), but never waiting let the emulation thread run far ahead, which was
++    // 2.5-4% slower in GPU-heavy scenes (SM3DL title). Wait for the previous frame's work only:
++    // one frame of overlap. persist.gammaos.azahar_nano.tick_wait: 1 = full drain every frame,
++    // 2 = never wait (the cache tick still drains when it has to).
++    static const int wait_mode = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.tick_wait", v);
++        return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
++    }();
++    if (wait_mode == 1 || res_cache.TickFrameNeedsIdleWorker()) {
++        scheduler.WaitWorker();
++    } else if (wait_mode == 0) {
++        scheduler.DispatchWork();
++        const u64 mark = scheduler.DispatchedChunks();
++        scheduler.WaitWorkerUpTo(previous_frame_mark);
++        previous_frame_mark = mark;
++    }
+     res_cache.TickFrame();
+     pipeline_cache.TickFrame();
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 0c3a3b7..27e1de4 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -77,6 +77,8 @@ public:
+     bool DiskResourcesLoadCrashed(u64 title_id) override;
+ 
+ private:
++    u64 previous_frame_mark = 0;
++
+     /// Syncs pipeline state from PICA registers
+     void SyncDrawState();
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index e7d3085..13377b2 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -2,8 +2,13 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <cerrno>
+ #include <mutex>
++#include <sched.h>
++#include <sys/system_properties.h>
+ #include <utility>
++#include "common/gammaos_tweak.h"
++#include "common/logging/log.h"
+ #include "common/microprofile.h"
+ #include "common/thread.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -90,6 +95,14 @@ void Scheduler::WaitWorker() {
+     std::scoped_lock el{execution_mutex};
+ }
+ 
++void Scheduler::WaitWorkerUpTo(u64 count) {
++    if (!use_worker_thread || chunks_done.load(std::memory_order_acquire) >= count) {
++        return;
++    }
++    std::unique_lock dl{done_mutex};
++    done_cv.wait(dl, [&] { return chunks_done.load(std::memory_order_acquire) >= count; });
++}
++
+ void Scheduler::Wait(u64 tick) {
+     if (tick >= master_semaphore->CurrentTick()) {
+         // Make sure we are not waiting for the current tick without signalling
+@@ -109,6 +122,7 @@ void Scheduler::DispatchWork() {
+         std::scoped_lock ql{queue_mutex};
+         work_queue.push(std::move(chunk));
+     }
++    ++chunks_dispatched;
+ 
+     event_cv.notify_all();
+     AcquireNewChunk();
+@@ -157,6 +171,11 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
+                 AllocateWorkerCommandBuffers();
+             }
+         }
++        {
++            std::scoped_lock dl{done_mutex};
++            chunks_done.fetch_add(1, std::memory_order_release);
++        }
++        done_cv.notify_all();
+ 
+         {
+             std::scoped_lock rl{reserve_mutex};
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index 2179143..4b93cc4 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -4,7 +4,10 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <condition_variable>
+ #include <functional>
++#include <mutex>
+ #include <memory>
+ #include <utility>
+ #include "common/alignment.h"
+@@ -47,6 +50,14 @@ public:
+     /// Sends currently recorded work to the worker thread.
+     void DispatchWork();
+ 
++    /// GammaOS: number of chunks dispatched so far (a mark for WaitWorkerUpTo).
++    [[nodiscard]] u64 DispatchedChunks() const noexcept {
++        return chunks_dispatched;
++    }
++
++    /// GammaOS: waits until the worker has executed the first `count` dispatched chunks.
++    void WaitWorkerUpTo(u64 count);
++
+     /// Records the command to the current chunk.
+     template <typename T>
+     void Record(T&& command) {
+@@ -206,6 +217,11 @@ private:
+     std::mutex reserve_mutex;
+     std::mutex queue_mutex;
+     std::condition_variable_any event_cv;
++    // GammaOS: chunks handed to the worker (emulation thread only) and chunks it finished.
++    u64 chunks_dispatched = 0;
++    std::atomic<u64> chunks_done{0};
++    std::mutex done_mutex;
++    std::condition_variable done_cv;
+     std::jthread worker_thread;
+     bool use_worker_thread;
+ };

@@ -1,0 +1,365 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: shader compile threads and pipeline cache preload
+
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 6678a39..16515ce 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -606,6 +606,10 @@ struct Values {
+     // GammaOS tweak: full-surface clears through a render pass with loadOp CLEAR
+     // instead of vkCmdClearColorImage (tile-based GPUs clear in on-chip memory).
+     bool gammaos_renderpass_clears = false;
++    // Wait for the boot pipeline preload to finish compiling before the game starts.
++    bool gammaos_preload_wait = true;
++    // Set by the frontend (Start on the loading screen): stop waiting for shader precompiles.
++    std::atomic<bool> gammaos_skip_preload{false};
+     // GammaOS tweak: deferred full-surface clears folded into the next render
+     // pass's load ops (saves a full store and reload of the target).
+     bool gammaos_fold_clears = false;
+diff --git a/src/common/thread_worker.h b/src/common/thread_worker.h
+index 40e46e2..bc34730 100644
+--- a/src/common/thread_worker.h
++++ b/src/common/thread_worker.h
+@@ -4,6 +4,8 @@
+ 
+ #pragma once
+ 
++#include <deque>
++
+ #include <atomic>
+ #include <condition_variable>
+ #include <functional>
+@@ -20,6 +22,15 @@
+ 
+ namespace Common {
+ 
++// GammaOS: shader and pipeline compile jobs queued or running in any compile worker,
++// read by the frontend for its "Compiling shaders" notice.
++inline std::atomic<int> g_compile_jobs{0};
++
++// GammaOS: set when this session found the game's disk shader cache stale or unreadable
++// (an emulator update changed the shader generator, a driver change, a damaged file) and
++// is rebuilding it, so the frontend can say why the game waits on shader compiles.
++inline std::atomic<bool> g_shader_cache_rebuild{false};
++
+ template <class StateType = void>
+ class StatefulThreadWorker {
+     static constexpr bool with_state = !std::is_same_v<StateType, void>;
+@@ -38,7 +49,9 @@ class StatefulThreadWorker {
+ public:
+     explicit StatefulThreadWorker(std::size_t num_workers, std::string_view name,
+                                   StateMaker func = {})
+-        : workers_queued{num_workers}, thread_name{name} {
++        : workers_queued{num_workers}, thread_name{name},
++          compile_worker{name.find("ipeline") != std::string_view::npos ||
++                         name.find("Shader") != std::string_view::npos} {
+         const auto lambda = [this, func](std::stop_token stop_token, std::size_t index) {
+             Common::SetCurrentThreadName(thread_name.data());
+             {
+@@ -55,8 +68,13 @@ public:
+                         if (stop_token.stop_requested()) {
+                             break;
+                         }
+-                        task = std::move(requests.front());
+-                        requests.pop();
++                        if (newest_first) {
++                            task = std::move(requests.back());
++                            requests.pop_back();
++                        } else {
++                            task = std::move(requests.front());
++                            requests.pop_front();
++                        }
+                     }
+                     if constexpr (with_state) {
+                         task(&state);
+@@ -64,6 +82,9 @@ public:
+                         task();
+                     }
+                     ++work_done;
++                    if (compile_worker) {
++                        g_compile_jobs.fetch_sub(1, std::memory_order_relaxed);
++                    }
+                 }
+             }
+             ++workers_stopped;
+@@ -84,8 +105,11 @@ public:
+     void QueueWork(Task work) {
+         {
+             std::unique_lock lock{queue_mutex};
+-            requests.emplace(std::move(work));
++            requests.emplace_back(std::move(work));
+             ++work_scheduled;
++            if (compile_worker) {
++                g_compile_jobs.fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+         condition.notify_one();
+     }
+@@ -102,12 +126,26 @@ public:
+         });
+     }
+ 
++    // GammaOS: progress of the queued work (for a loading screen).
++    std::size_t WorkDone() const noexcept {
++        return work_done.load();
++    }
++    std::size_t WorkScheduled() const noexcept {
++        return work_scheduled.load();
++    }
++
++    // GammaOS: take the most recently queued work first (last in, first out).
++    void SetNewestFirst(bool value) noexcept {
++        newest_first = value;
++    }
++
+     const std::size_t NumWorkers() const noexcept {
+         return threads.size();
+     }
+ 
+ private:
+-    std::queue<Task> requests;
++    std::deque<Task> requests;
++    std::atomic<bool> newest_first{false};
+     std::mutex queue_mutex;
+     std::condition_variable_any condition;
+     std::condition_variable wait_condition;
+@@ -116,6 +154,7 @@ private:
+     std::atomic<std::size_t> workers_stopped{};
+     std::atomic<std::size_t> workers_queued{};
+     std::string_view thread_name;
++    bool compile_worker = false;
+     std::vector<std::jthread> threads;
+ };
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index c8de11e..7fc19cc 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -94,6 +94,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
+       update_queue{update_queue_},
+       num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
++          // Default 2 (upstream: half the cores): with 4 compile threads competing with the
++          // emulation threads a cold shader cache ran the game at 25-35 fps, with 2 at 38-51.
+       pipeline_workers{num_worker_threads, "Pipeline workers"},
+       shader_workers{num_worker_threads, "Shader workers"},
+       descriptor_heaps{
+@@ -104,6 +106,14 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+           instance, vk::ShaderStageFlagBits::eVertex,
+           GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {
+     scheduler.RegisterOnDispatch([this] { update_queue.Flush(); });
++    {
++        // GammaOS: hardware path pipelines build newest first, so the ones the current
++        // scene asks for finish before older requests (persist.gammaos.azahar_nano.build_order
++        // = fifo keeps the upstream order).
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.build_order", v);
++        pipeline_workers.SetNewestFirst(std::string_view{v} != "fifo");
++    }
+     profile = Pica::Shader::Profile{
+         .enable_accurate_mul = false,
+         .has_separable_shaders = true,
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b60e375..a7a4c50 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -499,7 +499,13 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+         SetupIndexArray();
+     }
+ 
+-    const bool wait_built = !async_shaders || regs.pipeline.num_vertices <= 6;
++    static const bool async_small = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_small", v);
++        return v[0] == '1';
++    }();
++        const bool wait_built =
++            !async_shaders || (!async_small && regs.pipeline.num_vertices <= 6);
+     if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
+         return true;
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index e925ea0..d6012f4 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -29,6 +29,7 @@
+     do {                                                                                           \
+         LOG_ERROR(Render_Vulkan, "Malformed disk shader cache");                                   \
+         cleanup_on_error();                                                                        \
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);                     \
+         return false;                                                                              \
+     } while (0)
+ 
+@@ -81,9 +82,35 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
+     if (!stop_loading && !InitGSCache(stop_loading, new_callback)) {
+         RecreateCache(gs_cache, CacheFileType::GS_CACHE);
+     }
++    const std::size_t done_before = parent.pipeline_workers.WorkDone();
++    const std::size_t scheduled_before = parent.pipeline_workers.WorkScheduled();
+     if (!stop_loading && !InitPLCache(stop_loading, new_callback)) {
+         RecreateCache(pl_cache, CacheFileType::PL_CACHE);
+     }
++
++    // GammaOS: InitPLCache only queues the pipelines that need a driver compile.
++    // Wait for them here (reporting progress) so the game does not start while the
++    // workers are still compiling the whole cache and every frame waits on them.
++    const std::size_t queued = parent.pipeline_workers.WorkScheduled() - scheduled_before;
++    if (queued > 0 && Settings::values.gammaos_preload_wait) {
++        const auto start = std::chrono::steady_clock::now();
++        std::size_t last_reported = static_cast<std::size_t>(-1);
++        while (!stop_loading && !Settings::values.gammaos_skip_preload) {
++            const std::size_t done = parent.pipeline_workers.WorkDone() - done_before;
++            if (done >= queued) {
++                break;
++            }
++            if (callback && done != last_reported) {
++                callback(VideoCore::LoadCallbackStage::Build, done, queued, "Pipeline compile");
++                last_reported = done;
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(20));
++        }
++        LOG_INFO(Render_Vulkan, "Preload: {} pipelines compiled by the driver in {} ms", queued,
++                 std::chrono::duration_cast<std::chrono::milliseconds>(
++                     std::chrono::steady_clock::now() - start)
++                     .count());
++    }
+ }
+ 
+ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
+@@ -157,7 +184,12 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
+ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
+     const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user) {
+ 
+-    const FSConfig fs_config{regs};
++    // GammaOS: key the shader on the config after the device profile is applied.
++    // The generators apply it anyway (idempotent), and fields the profile clears
++    // (min/max blend emulation and logic op on Vulkan, border emulation with
++    // native border colors) no longer split identical shaders.
++    FSConfig fs_config{regs};
++    fs_config.ApplyProfile(parent.profile);
+     const auto fs_config_hash = fs_config.Hash();
+     const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
+     auto& shader = it->second;
+@@ -624,18 +656,21 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
+         LOG_ERROR(Render_Vulkan,
+                   "Cache was created for a different PicaVSConfigState, resetting...");
+         cleanup_on_error();
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+         return false;
+     }
+ 
+     if (file_info->source_hash != GetSourceFileCacheVersionHash()) {
+         LOG_INFO(Render_Vulkan, "Cache contains old vertex program, cache needs regeneration.");
+         regenerate_file = std::make_unique<CacheFile>(GetVSFile(title_id, true));
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+     }
+ 
+     if (file_info->profile != parent.profile && !regenerate_file) {
+         LOG_INFO(Render_Vulkan,
+                  "Cache has driver and user settings mismatch, cache needs regeneration.");
+         regenerate_file = std::make_unique<CacheFile>(GetVSFile(title_id, true));
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+     }
+ 
+     if (regenerate_file) {
+@@ -934,18 +969,21 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
+     if (file_info->config_struct_hash != FSConfig::StructHash()) {
+         LOG_ERROR(Render_Vulkan, "Cache was created for a different FSConfig, resetting...");
+         cleanup_on_error();
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+         return false;
+     }
+ 
+     if (file_info->source_hash != GetSourceFileCacheVersionHash()) {
+         LOG_INFO(Render_Vulkan, "Cache contains old fragment program, cache needs regeneration.");
+         regenerate_file = std::make_unique<CacheFile>(GetFSFile(title_id, true));
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+     }
+ 
+     if (file_info->profile != parent.profile && !regenerate_file) {
+         LOG_INFO(Render_Vulkan,
+                  "Cache has driver and user settings mismatch, cache needs regeneration.");
+         regenerate_file = std::make_unique<CacheFile>(GetFSFile(title_id, true));
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+     }
+ 
+     if (regenerate_file) {
+@@ -1152,6 +1190,7 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
+         LOG_ERROR(Render_Vulkan,
+                   "Cache was created for a different PicaGSConfigState, resetting...");
+         cleanup_on_error();
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+         return false;
+     }
+ 
+@@ -1163,12 +1202,14 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
+     if (geo_shaders_needed && file_info->source_hash != GetSourceFileCacheVersionHash()) {
+         LOG_INFO(Render_Vulkan, "Cache contains old fragment program, cache needs regeneration.");
+         regenerate_file = std::make_unique<CacheFile>(GetGSFile(title_id, true));
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+     }
+ 
+     if (geo_shaders_needed && file_info->profile != parent.profile && !regenerate_file) {
+         LOG_INFO(Render_Vulkan,
+                  "Cache has driver and user settings mismatch, cache needs regeneration.");
+         regenerate_file = std::make_unique<CacheFile>(GetGSFile(title_id, true));
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+     }
+ 
+     if (regenerate_file) {
+@@ -1374,6 +1415,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+         LOG_ERROR(Render_Vulkan,
+                   "Cache was created for a different StaticPipelineInfo, resetting...");
+         cleanup_on_error();
++        Common::g_shader_cache_rebuild.store(true, std::memory_order_relaxed);
+         return false;
+     }
+ 
+diff --git a/src/video_core/shader/generator/pica_fs_config.cpp b/src/video_core/shader/generator/pica_fs_config.cpp
+index 2237bb2..90b5413 100644
+--- a/src/video_core/shader/generator/pica_fs_config.cpp
++++ b/src/video_core/shader/generator/pica_fs_config.cpp
+@@ -48,6 +48,9 @@ void FramebufferConfig::ApplyProfile(const Profile& profile) {
+     // Emulate logic op in the shader if needed and not supported.
+     if (!profile.has_logic_op && !alphablend_enable) {
+         logic_op.Assign(requested_logic_op);
++    } else {
++        // GammaOS: the requested op is not used by the shader then; keep it out of the key.
++        requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+     }
+ 
+     if (!alphablend_enable) {
+@@ -67,6 +70,13 @@ void FramebufferConfig::ApplyProfile(const Profile& profile) {
+             requested_alpha_blend.SetMinMaxEmulationDisabled();
+         }
+     }
++    // GammaOS: without min/max emulation the shader never reads the blend factors
++    // (the pipeline's blend state does the blending); keep them out of the key.
++    if (!requested_rgb_blend.RequiresMinMaxEmulation() &&
++        !requested_alpha_blend.RequiresMinMaxEmulation()) {
++        requested_rgb_blend = {};
++        requested_alpha_blend = {};
++    }
+ }
+ 
+ TextureConfig::TextureConfig(const Pica::TexturingRegs& regs) {
+@@ -80,8 +90,17 @@ TextureConfig::TextureConfig(const Pica::TexturingRegs& regs) {
+ 
+     const auto pica_textures = regs.GetTextures();
+     for (u32 tex_index = 0; tex_index < 3; tex_index++) {
+-        requested_wrap[tex_index].s = pica_textures[tex_index].config.wrap_s;
+-        requested_wrap[tex_index].t = pica_textures[tex_index].config.wrap_t;
++        // GammaOS: the generators only use the wrap modes to decide clamp-to-border
++        // emulation (TextureConfig::ApplyProfile), so keep just that distinction in
++        // the key. The raw modes split identical shaders: in Super Mario 3D Land they
++        // nearly doubled the fragment shaders (342 distinct programs, 647 keys).
++        using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
++        const auto border_only = [](WrapMode mode) {
++            return mode == WrapMode::ClampToBorder ? WrapMode::ClampToBorder
++                                                   : WrapMode::ClampToEdge;
++        };
++        requested_wrap[tex_index].s = border_only(pica_textures[tex_index].config.wrap_s);
++        requested_wrap[tex_index].t = border_only(pica_textures[tex_index].config.wrap_t);
+ 
+         texture_border_color[tex_index].enable_s.Assign(false);
+         texture_border_color[tex_index].enable_t.Assign(false);

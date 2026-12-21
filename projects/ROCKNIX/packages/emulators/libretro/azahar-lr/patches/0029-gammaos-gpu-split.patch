@@ -1,0 +1,991 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: GPU worker split behind a switch
+
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index d59d84b..90a9a9d 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -1131,11 +1131,10 @@ std::string MemorySystem::ReadCString(VAddr vaddr, std::size_t max_length) {
+ }
+ 
+ MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
+-    if (address >= phys_mem_region_info_cache.region_start &&
+-        address < phys_mem_region_info_cache.region_end) {
+-        return phys_mem_region_info_cache;
+-    }
+-
++    // GammaOS: no one-entry cache here. Shared, it raced between the emulation thread, the GPU
++    // worker and the draw stage (a half-updated entry gave a pointer megabytes past a mapping);
++    // per thread, the TLS descriptor lookup of a shared library cost more than the four-entry
++    // search below saves. The search is a handful of compares.
+     constexpr std::array memory_areas = {
+         std::make_pair(VRAM_PADDR, VRAM_SIZE),
+         std::make_pair(DSP_RAM_PADDR, DSP_RAM_SIZE),
+@@ -1152,28 +1151,21 @@ MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address
+     if (area == memory_areas.end()) [[unlikely]] {
+         LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
+                   impl->GetPC());
+-        phys_mem_region_info_cache = PhysMemRegionInfo();
+-        return phys_mem_region_info_cache;
++        return PhysMemRegionInfo();
+     }
+ 
+     switch (area->first) {
+     case VRAM_PADDR:
+-        phys_mem_region_info_cache = {&impl->vram_mem, area->first, area->second};
+-        break;
++        return {&impl->vram_mem, area->first, area->second};
+     case DSP_RAM_PADDR:
+-        phys_mem_region_info_cache = {&impl->dsp_mem, area->first, area->second};
+-        break;
++        return {&impl->dsp_mem, area->first, area->second};
+     case FCRAM_PADDR:
+-        phys_mem_region_info_cache = {&impl->fcram_mem, area->first, area->second};
+-        break;
++        return {&impl->fcram_mem, area->first, area->second};
+     case N3DS_EXTRA_RAM_PADDR:
+-        phys_mem_region_info_cache = {&impl->n3ds_extra_ram_mem, area->first, area->second};
+-        break;
++        return {&impl->n3ds_extra_ram_mem, area->first, area->second};
+     default:
+-        UNREACHABLE();
++        return PhysMemRegionInfo();
+     }
+-
+-    return phys_mem_region_info_cache;
+ }
+ 
+ u8* MemorySystem::GetPhysicalPointer(PAddr address) {
+diff --git a/src/core/memory.h b/src/core/memory.h
+index 6a1554a..43781d0 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -808,7 +808,6 @@ private:
+     class Impl;
+     std::unique_ptr<Impl> impl;
+ 
+-    PhysMemRegionInfo phys_mem_region_info_cache{};
+ 
+     friend class boost::serialization::access;
+     template <class Archive>
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index cffa3e9..7f3add4 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -115,6 +115,8 @@ struct GPU::DrawRanges {
+ namespace {
+ // True on the GPU worker thread (it never waits for itself).
+ thread_local bool t_gpu_worker = false;
++// True on the draw stage's thread (GPU worker split).
++thread_local bool t_draw_stage = false;
+ // Diagnostics: P3D interrupts the worker raised (credited or not), per thread.
+ thread_local u32 t_worker_p3d = 0;
+ 
+@@ -187,6 +189,7 @@ struct GPU::Async {
+ 
+     void Run(const char* name = "AzaharGpu", bool draw_stage = false) {
+         t_gpu_worker = true;
++        t_draw_stage = draw_stage;
+         pthread_setname_np(pthread_self(), name);
+         // Same priority as the emulation thread: the two run side by side.
+         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -10);
+@@ -296,6 +299,9 @@ void GPU::AsyncDrain(void* caller) {
+         if (log) {
+             const auto t0 = std::chrono::steady_clock::now();
+             async->WaitIdle();
++            if (draw) {
++                draw->WaitIdle();
++            }
+             const auto t1 = std::chrono::steady_clock::now();
+             void* site = caller ? caller : __builtin_return_address(0);
+             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+@@ -328,6 +334,9 @@ void GPU::AsyncDrain(void* caller) {
+             }
+         } else {
+             async->WaitIdle();
++            if (draw) {
++                draw->WaitIdle();
++            }
+         }
+     }
+     async->Deliver();
+@@ -355,6 +364,9 @@ bool GPU::AsyncWaitProgress() {
+             async->WaitProgress();
+         } else {
+             async->WaitIdle();
++            if (draw) {
++                draw->WaitIdle();
++            }
+         }
+     }
+     return async->Deliver() != 0;
+@@ -748,6 +760,7 @@ void GPU::SyncShadow() {
+ }
+ 
+ bool GPU::AsyncPending() const {
++    return (async && async->pending.load(std::memory_order_acquire) != 0) || (draw && draw->pending.load(std::memory_order_acquire) != 0);
+ }
+ 
+ bool GPU::AsyncActive() const {
+@@ -789,9 +802,319 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
+         LOG_INFO(HW_GPU, "async GPU mode {}: {} on a worker thread{}", async->mode,
+                  async->mode >= 2 ? "GPU register writes and commands" : "command lists",
+                  async->eager ? ", interrupts raised at submit" : "");
++        if (impl->pica_draw) {
++            // GPU worker split: the walker (this worker) parses lists and writes registers;
++            // every draw, fill, transfer and interrupt goes down a second queue to the draw
++            // stage, which owns the rasterizer and draws from pica_draw, a mirror of the
++            // walker's PICA state taken at each draw.
++            draw = std::make_unique<Async>();
++            draw->mode = async->mode;
++            draw->eager = async->eager;
++            impl->pica_draw->BindRasterizer(impl->rasterizer);
++            impl->pica.SetDrawSink([this](bool is_indexed) { EnqueueDraw(is_indexed); });
++            impl->pica.SetImmediateSink([this](const Pica::AttributeBuffer& vertex, bool reset) {
++                EnqueueDraw(false, &vertex, reset);
++            });
++            draw->thread = std::thread([d = draw.get()] { d->Run("AzaharDraw", true); });
++            LOG_INFO(HW_GPU, "GPU worker split: draws on a second thread");
++        }
+     }
+ }
+ 
++// GammaOS GPU worker split: the per-draw state handed from the walker to the draw stage.
++struct GPU::DrawJob {
++    Pica::RegsInternal regs;
++    Pica::DirtyRegs dirty;
++    Pica::Uniforms vs_uniforms;
++    Pica::Uniforms gs_uniforms;
++    bool vs_uniforms_dirty = false, gs_uniforms_dirty = false;
++    u32 vs_lo = 0, vs_hi = 0, gs_lo = 0, gs_hi = 0;
++    bool vs_bi = false, gs_bi = false;
++    bool has_vs_program = false, has_gs_program = false;
++    Pica::ProgramCode vs_program, gs_program;
++    Pica::SwizzleData vs_swizzle, gs_swizzle;
++    u32 vs_prog_size = 0, vs_swz_size = 0, gs_prog_size = 0, gs_swz_size = 0;
++    u32 lighting_dirty = 0;
++    std::array<std::array<Pica::PicaCore::Lighting::LutEntry, 256>, 24> luts;
++    bool fog_dirty = false;
++    std::array<Pica::PicaCore::Fog::LutEntry, 128> fog;
++    u8 proctex_dirty = 0;
++    decltype(Pica::PicaCore::ProcTex::noise_table) noise_table;
++    decltype(Pica::PicaCore::ProcTex::color_map_table) color_map_table;
++    decltype(Pica::PicaCore::ProcTex::alpha_map_table) alpha_map_table;
++    decltype(Pica::PicaCore::ProcTex::color_table) color_table;
++    decltype(Pica::PicaCore::ProcTex::color_diff_table) color_diff_table;
++    Pica::AttributeBuffer default_attributes;
++    bool has_default_attributes = false;
++    bool has_gs = false;
++    u64 serial = 0;
++    bool indexed = false;
++    bool immediate = false;
++    bool reset_geometry_pipeline = false;
++    Pica::AttributeBuffer vertex;
++    std::shared_ptr<const void> snap_owner;
++    const GammaSnapshot::Snapshot* snap = nullptr;
++};
++
++// On the walker: mirrors what the rasterizer reads into a job and queues the draw.
++void GPU::EnqueueDraw(bool is_indexed, const void* immediate_vertex, bool reset_geometry_pipeline) {
++    std::unique_ptr<DrawJob> job;
++    {
++        std::scoped_lock lock{job_pool_mutex};
++        if (!job_pool.empty()) {
++            job = std::move(job_pool.back());
++            job_pool.pop_back();
++        }
++    }
++    if (!job) {
++        job = std::make_unique<DrawJob>();
++    }
++    auto& p = impl->pica;
++    const bool full = force_full_job;
++    force_full_job = false;
++    // Only the 64-register chunks with a dirty bit travel (the draw stage keeps the rest from
++    // earlier jobs); the mirror was a third of both stages when the whole file went each draw.
++    job->dirty = p.dirty_regs;
++    if (full) {
++        job->dirty.SetAllDirty();
++    }
++    for (std::size_t w = 0; w < job->dirty.qwords.size(); w++) {
++        if (job->dirty.qwords[w] != 0) {
++            const std::size_t first = w * 64;
++            const std::size_t count = std::min<std::size_t>(64, Pica::RegsInternal::NUM_REGS - first);
++            std::memcpy(&job->regs.reg_array[first], &p.regs.internal.reg_array[first],
++                        count * sizeof(u32));
++        }
++    }
++    p.dirty_regs.Reset();
++    const auto take_setup = [full](Pica::ShaderSetup& setup, Pica::Uniforms& uniforms, bool& dirty,
++                                   u32& lo, u32& hi, bool& bi) {
++        dirty = setup.uniforms_dirty || full;
++        lo = full ? 0 : std::min<u32>(setup.dirty_f_lo, 96);
++        hi = full ? 96 : std::min<u32>(setup.dirty_f_hi, 96);
++        bi = setup.dirty_bi || full;
++        if (dirty && lo < hi) {
++            std::copy(setup.uniforms.f.begin() + lo, setup.uniforms.f.begin() + hi,
++                      uniforms.f.begin() + lo);
++        }
++        if (bi) {
++            uniforms.b = setup.uniforms.b;
++            uniforms.i = setup.uniforms.i;
++        }
++        setup.uniforms_dirty = false;
++        setup.dirty_f_lo = static_cast<u32>(setup.uniforms.f.size());
++        setup.dirty_f_hi = 0;
++        setup.dirty_bi = false;
++    };
++    take_setup(p.vs_setup, job->vs_uniforms, job->vs_uniforms_dirty, job->vs_lo, job->vs_hi,
++               job->vs_bi);
++    job->has_gs = full || p.regs.internal.pipeline.use_gs != Pica::PipelineRegs::UseGS::No;
++    if (job->has_gs) {
++        take_setup(p.gs_setup, job->gs_uniforms, job->gs_uniforms_dirty, job->gs_lo, job->gs_hi,
++                   job->gs_bi);
++    } else {
++        job->gs_uniforms_dirty = false;
++    }
++    // The program goes down only when its content changed (the game re-uploads identical
++    // code; GetProgramCodeHash is cached while nothing was written).
++    const u64 vs_hash = p.vs_setup.GetProgramCodeHash() ^ (p.vs_setup.GetSwizzleDataHash() * 31);
++    job->has_vs_program = full || vs_hash != last_vs_hash;
++    if (job->has_vs_program) {
++        last_vs_hash = vs_hash;
++        job->vs_program = p.vs_setup.GetProgramCode();
++        job->vs_swizzle = p.vs_setup.GetSwizzleData();
++        job->vs_prog_size = p.vs_setup.GetBiggestProgramSize();
++        job->vs_swz_size = p.vs_setup.GetBiggestSwizzleSize();
++    }
++    const u64 gs_hash = p.gs_setup.GetProgramCodeHash() ^ (p.gs_setup.GetSwizzleDataHash() * 31);
++    job->has_gs_program = job->has_gs && (full || gs_hash != last_gs_hash);
++    if (job->has_gs_program) {
++        last_gs_hash = gs_hash;
++        job->gs_program = p.gs_setup.GetProgramCode();
++        job->gs_swizzle = p.gs_setup.GetSwizzleData();
++        job->gs_prog_size = p.gs_setup.GetBiggestProgramSize();
++        job->gs_swz_size = p.gs_setup.GetBiggestSwizzleSize();
++    }
++    job->lighting_dirty = p.lighting.lut_dirty | (full ? Pica::PicaCore::Lighting::LutAllDirty : 0);
++    if (job->lighting_dirty) {
++        for (u32 i = 0; i < 24; i++) {
++            if (job->lighting_dirty & (1u << i)) {
++                job->luts[i] = p.lighting.luts[i];
++            }
++        }
++        p.lighting.lut_dirty = 0;
++    }
++    job->fog_dirty = p.fog.lut_dirty || full;
++    if (job->fog_dirty) {
++        job->fog = p.fog.lut;
++        p.fog.lut_dirty = false;
++    }
++    job->proctex_dirty = p.proctex.table_dirty | (full ? Pica::PicaCore::ProcTex::TableAllDirty : 0);
++    if (job->proctex_dirty) {
++        job->noise_table = p.proctex.noise_table;
++        job->color_map_table = p.proctex.color_map_table;
++        job->alpha_map_table = p.proctex.alpha_map_table;
++        job->color_table = p.proctex.color_table;
++        job->color_diff_table = p.proctex.color_diff_table;
++        p.proctex.table_dirty = 0;
++    }
++    static_assert(sizeof(Pica::AttributeBuffer) == sizeof(last_default_attributes));
++    job->has_default_attributes =
++        full || std::memcmp(last_default_attributes.data(), &p.input_default_attributes,
++                            sizeof(Pica::AttributeBuffer)) != 0;
++    if (job->has_default_attributes) {
++        job->default_attributes = p.input_default_attributes;
++        std::memcpy(last_default_attributes.data(), &p.input_default_attributes,
++                    sizeof(Pica::AttributeBuffer));
++    }
++    if (GxLogOn()) {
++        static u32 logged = 0;
++        if (logged++ < 12) {
++            LOG_INFO(HW_GPU, "gx draw job {}: indexed {} verts {} base {:08X} topo {} fb {:08X} full {} vsprog {}",
++                     logged, is_indexed, p.regs.internal.pipeline.num_vertices,
++                     p.regs.internal.pipeline.vertex_attributes.GetPhysicalBaseAddress(),
++                     static_cast<int>(p.regs.internal.pipeline.triangle_topology.Value()),
++                     p.regs.internal.framebuffer.framebuffer.GetColorBufferPhysicalAddress(), full,
++                     job->has_vs_program);
++        }
++    }
++    job->serial = p.CmdListSerial();
++    job->indexed = is_indexed;
++    job->immediate = immediate_vertex != nullptr;
++    job->reset_geometry_pipeline = reset_geometry_pipeline;
++    if (immediate_vertex) {
++        job->vertex = *static_cast<const Pica::AttributeBuffer*>(immediate_vertex);
++    }
++    job->snap_owner = GammaSnapshot::t_owner;
++    job->snap = GammaSnapshot::t_active;
++    DrawJob* raw = job.release();
++    draw->Enqueue([this, raw] {
++        std::unique_ptr<DrawJob> owned{raw};
++        RunDraw(*owned);
++        owned->snap_owner.reset();
++        std::scoped_lock lock{job_pool_mutex};
++        if (job_pool.size() < 1024) {
++            job_pool.push_back(std::move(owned));
++        }
++    });
++}
++
++// On the draw stage: installs the job's state into the draw core and draws.
++void GPU::RunDraw(DrawJob& job) {
++    auto& p = *impl->pica_draw;
++    for (std::size_t w = 0; w < job.dirty.qwords.size(); w++) {
++        if (job.dirty.qwords[w] != 0) {
++            const std::size_t first = w * 64;
++            const std::size_t count = std::min<std::size_t>(64, Pica::RegsInternal::NUM_REGS - first);
++            std::memcpy(&p.regs.internal.reg_array[first], &job.regs.reg_array[first],
++                        count * sizeof(u32));
++        }
++    }
++    p.dirty_regs.Merge(job.dirty);
++    const auto put_setup = [](Pica::ShaderSetup& setup, const Pica::Uniforms& uniforms, bool dirty,
++                              u32 lo, u32 hi, bool bi) {
++        if (!dirty) {
++            return;
++        }
++        if (lo < hi) {
++            std::copy(uniforms.f.begin() + lo, uniforms.f.begin() + hi, setup.uniforms.f.begin() + lo);
++        }
++        if (bi) {
++            setup.uniforms.b = uniforms.b;
++            setup.uniforms.i = uniforms.i;
++        }
++        setup.uniforms_dirty = true;
++        setup.dirty_f_lo = std::min(setup.dirty_f_lo, lo);
++        setup.dirty_f_hi = std::max(setup.dirty_f_hi, hi);
++        setup.dirty_bi = setup.dirty_bi || bi;
++    };
++    put_setup(p.vs_setup, job.vs_uniforms, job.vs_uniforms_dirty, job.vs_lo, job.vs_hi, job.vs_bi);
++    if (job.has_gs) {
++        put_setup(p.gs_setup, job.gs_uniforms, job.gs_uniforms_dirty, job.gs_lo, job.gs_hi,
++                  job.gs_bi);
++    }
++    if (job.has_vs_program) {
++        p.vs_setup.UpdateProgramCode(job.vs_program, job.vs_prog_size);
++        p.vs_setup.UpdateSwizzleData(job.vs_swizzle, job.vs_swz_size);
++    }
++    if (job.has_gs_program) {
++        p.gs_setup.UpdateProgramCode(job.gs_program, job.gs_prog_size);
++        p.gs_setup.UpdateSwizzleData(job.gs_swizzle, job.gs_swz_size);
++    }
++    if (job.lighting_dirty) {
++        for (u32 i = 0; i < 24; i++) {
++            if (job.lighting_dirty & (1u << i)) {
++                p.lighting.luts[i] = job.luts[i];
++            }
++        }
++        p.lighting.lut_dirty |= job.lighting_dirty;
++    }
++    if (job.fog_dirty) {
++        p.fog.lut = job.fog;
++        p.fog.lut_dirty = true;
++    }
++    if (job.proctex_dirty) {
++        p.proctex.noise_table = job.noise_table;
++        p.proctex.color_map_table = job.color_map_table;
++        p.proctex.alpha_map_table = job.alpha_map_table;
++        p.proctex.color_table = job.color_table;
++        p.proctex.color_diff_table = job.color_diff_table;
++        p.proctex.table_dirty |= job.proctex_dirty;
++    }
++    if (job.has_default_attributes) {
++        p.input_default_attributes = job.default_attributes;
++    }
++    p.SetCmdListSerial(job.serial);
++    p.SyncPrimitiveAssembler();
++    // Diagnostics: a snapshot whose ranges do not hold their bytes would hand the rasterizer a
++    // guest address as a host pointer (the first split crash: FindMinMax at 0x184C9DCC).
++    if (job.snap) {
++        bool sane = job.snap_owner != nullptr;
++        for (const auto& r : job.snap->ranges) {
++            if (r.bytes.size() != r.size) {
++                sane = false;
++                break;
++            }
++        }
++        if (!sane) {
++            static u32 logged = 0;
++            if (logged++ < 20) {
++                LOG_ERROR(HW_GPU, "draw stage: snapshot {} with {} ranges owner {} is not sane",
++                          static_cast<const void*>(job.snap), job.snap->ranges.size(),
++                          job.snap_owner != nullptr);
++            }
++            job.snap = nullptr;
++        }
++    }
++    // split_snap=0: the draw stage reads vertex and index data live instead of from the
++    // list's submit-time snapshot (isolates the snapshot's lifetime in the split).
++    static const bool use_snap = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.split_snap", v);
++        return v[0] != '0';
++    }();
++    GammaSnapshot::t_active = use_snap ? job.snap : nullptr;
++    GammaSnapshot::t_owner = job.snap_owner;
++    if (GxLogOn()) {
++        static u32 logged = 0;
++        if (logged++ < 12) {
++            LOG_INFO(HW_GPU, "gx draw run {}: indexed {} verts {} base {:08X} topo {} fb {:08X} immediate {} hw_shader {}",
++                     logged, job.indexed, p.regs.internal.pipeline.num_vertices,
++                     p.regs.internal.pipeline.vertex_attributes.GetPhysicalBaseAddress(),
++                     static_cast<int>(p.regs.internal.pipeline.triangle_topology.Value()),
++                     p.regs.internal.framebuffer.framebuffer.GetColorBufferPhysicalAddress(),
++                     job.immediate, Settings::values.use_hw_shader.GetValue());
++        }
++    }
++    if (job.immediate) {
++        p.DrawImmediateMirrored(job.vertex, job.reset_geometry_pipeline);
++    } else {
++        p.DrawMirrored(job.indexed);
++    }
++    GammaSnapshot::t_active = nullptr;
++    GammaSnapshot::t_owner.reset();
++}
++
+ /// The async GPU mode the properties ask for: 0 to 3 when set, else 3 on the Mali devices and 0
+ /// elsewhere.
+ int GPU::AsyncModeFromProps() {
+@@ -806,6 +1129,15 @@ int GPU::AsyncModeFromProps() {
+     return Common::GammaOS::IsMaliDevice() ? 3 : 0;
+ }
+ 
++bool GPU::SplitWanted() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.gpu_split", v);
++        return v[0] == '1';
++    }();
++    return on && AsyncModeFromProps() >= 1;
++}
++
+ GPU::~GPU() {
+     if (async) {
+         GPU* expected = this;
+@@ -816,6 +1148,14 @@ GPU::~GPU() {
+         }
+         async->work_cv.notify_all();
+         async->thread.join();
++        if (draw) {
++            {
++                std::scoped_lock lock{draw->mutex};
++                draw->stop = true;
++            }
++            draw->work_cv.notify_all();
++            draw->thread.join();
++        }
+     }
+ }
+ 
+@@ -868,6 +1208,12 @@ void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
+         Async* a = async.get();
+         impl->signal_interrupt = [this, a, handler](Service::GSP::InterruptId id, u64 delay) {
+             if (t_gpu_worker) {
++                // GPU worker split: a list's interrupt is complete when the draw stage has run
++                // the draws before it, so the walker hands it down the draw queue.
++                if (draw && !t_draw_stage) {
++                    draw->Enqueue([this, id, delay] { impl->signal_interrupt(id, delay); });
++                    return;
++                }
+                 if (id == Service::GSP::InterruptId::P3D) {
+                     t_worker_p3d++;
+                 }
+@@ -895,6 +1241,9 @@ void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
+         impl->signal_interrupt = handler;
+     }
+     impl->pica.SetInterruptHandler(impl->signal_interrupt);
++    if (impl->pica_draw) {
++        impl->pica_draw->SetInterruptHandler(impl->signal_interrupt);
++    }
+ }
+ 
+ void GPU::FlushRegion(PAddr addr, u32 size) {
+@@ -934,7 +1283,12 @@ void GPU::ResetForLoad() {
+     RegisterVBlank();
+     impl->rasterizer->ResetForLoad();
+     impl->pica.ResetForLoad();
++    if (impl->pica_draw) {
++        impl->pica_draw->ResetForLoad();
++        force_full_job = true;
++    }
+ }
++
+ void GPU::ClearAll(bool flush) {
+     AsyncDrain();
+     impl->rasterizer->ClearAll(flush);
+@@ -1606,7 +1960,23 @@ void GPU::MemoryFill(u32 index, u32 intr_index) {
+     if (!config.trigger) {
+         return;
+     }
++    // GPU worker split: the fill runs on the draw stage, in order with the draws; the
++    // registers show it finished now (the guest reads them after a drain anyway).
++    if (draw && !t_draw_stage) {
++        const Pica::MemoryFillConfig copy = config;
++        config.trigger.Assign(0);
++        config.finished.Assign(1);
++        draw->Enqueue([this, copy, intr_index] { ExecuteFill(copy, intr_index); });
++        return;
++    }
++    ExecuteFill(config, intr_index);
++    // Reset "trigger" flag and set the "finish" flag
++    // This was confirmed to happen on hardware even if "address_start" is zero.
++    config.trigger.Assign(0);
++    config.finished.Assign(1);
++}
+ 
++void GPU::ExecuteFill(const Pica::MemoryFillConfig& config, u32 intr_index) {
+     // Perform memory fill.
+     if (right_eye_disabler->ShouldAllowFill(config.GetStartAddress(), config.GetEndAddress()) &&
+         !impl->rasterizer->AccelerateFill(config)) {
+@@ -1627,11 +1997,6 @@ void GPU::MemoryFill(u32 index, u32 intr_index) {
+             impl->signal_interrupt(Service::GSP::InterruptId::PSC1, delay);
+         }
+     }
+-
+-    // Reset "trigger" flag and set the "finish" flag
+-    // This was confirmed to happen on hardware even if "address_start" is zero.
+-    config.trigger.Assign(0);
+-    config.finished.Assign(1);
+ }
+ 
+ void GPU::MemoryTransfer() {
+@@ -1640,7 +2005,18 @@ void GPU::MemoryTransfer() {
+     if (!config.trigger.Value()) {
+         return;
+     }
++    // GPU worker split: the transfer runs on the draw stage, in order with the draws.
++    if (draw && !t_draw_stage) {
++        const Pica::DisplayTransferConfig copy = config;
++        config.trigger.Assign(0);
++        draw->Enqueue([this, copy] { ExecuteTransfer(copy); });
++        return;
++    }
++    ExecuteTransfer(config);
++    config.trigger.Assign(0);
++}
+ 
++void GPU::ExecuteTransfer(Pica::DisplayTransferConfig config) {
+     MICROPROFILE_SCOPE(GPU_DisplayTransfer);
+ 
+     // Notify debugger about the display transfer.
+@@ -1695,6 +2071,9 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
+     impl->renderer =
+         VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
+     impl->rasterizer = impl->renderer->Rasterizer();
++    if (impl->pica_draw) {
++        impl->pica_draw->BindRasterizer(impl->rasterizer);
++    }
+ 
+     // Rebind the rasterizer to the PICA GPU
+     impl->pica.BindRasterizer(impl->rasterizer);
+diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
+index b1b0af3..b4c387c 100644
+--- a/src/video_core/gpu.h
++++ b/src/video_core/gpu.h
+@@ -30,6 +30,9 @@ class DebugContext;
+ class PicaCore;
+ struct RegsLcd;
+ union ColorFill;
++struct MemoryFillConfig;
++struct DisplayTransferConfig;
++class DeadWork;
+ } // namespace Pica
+ 
+ namespace Frontend {
+@@ -63,6 +66,9 @@ public:
+                  Frontend::EmuWindow* secondary_window);
+     ~GPU();
+ 
++    /// GammaOS GPU worker split (persist.gammaos.azahar_nano.gpu_split=1 with an async GPU
++    /// mode): the command list walker and the draws run on two threads; decided at start.
++    static bool SplitWanted();
+     static int AsyncModeFromProps();
+ 
+     /// Sets the function to call for signalling GSP interrupts.
+@@ -196,6 +202,20 @@ private:
+     std::unique_ptr<RightEyeDisabler> right_eye_disabler;
+     struct Async;
+     std::unique_ptr<Async> async;
++    // GammaOS GPU worker split: the draw stage (second worker) and the per-draw state it gets.
++    struct DrawJob;
++    std::unique_ptr<Async> draw;
++    std::vector<std::unique_ptr<DrawJob>> job_pool;
++    std::mutex job_pool_mutex;
++    bool force_full_job = true;
++    u64 last_vs_hash = 0;
++    u64 last_gs_hash = 0;
++    std::array<u32, 64> last_default_attributes{}; // the default attribute buffer last mirrored
++    void EnqueueDraw(bool is_indexed, const void* immediate_vertex = nullptr,
++                     bool reset_geometry_pipeline = false);
++    void RunDraw(DrawJob& job);
++    void ExecuteFill(const Pica::MemoryFillConfig& config, u32 intr_index);
++    void ExecuteTransfer(Pica::DisplayTransferConfig config);
+ 
+ private:
+     friend class RightEyeDisabler;
+diff --git a/src/video_core/gpu_impl.h b/src/video_core/gpu_impl.h
+index 3963f24..f036329 100644
+--- a/src/video_core/gpu_impl.h
++++ b/src/video_core/gpu_impl.h
+@@ -28,6 +28,9 @@ struct GPU::Impl {
+     Memory::MemorySystem& memory;
+     std::shared_ptr<Pica::DebugContext> debug_context;
+     Pica::PicaCore pica;
++    /// GammaOS GPU worker split (persist.gammaos.azahar_nano.gpu_split): the core the draw
++    /// stage draws from; the walker mirrors pica's state into it at every draw.
++    std::unique_ptr<Pica::PicaCore> pica_draw;
+     GraphicsDebugger gpu_debugger;
+     std::unique_ptr<RendererBase> renderer;
+     RasterizerInterface* rasterizer;
+@@ -42,7 +45,10 @@ struct GPU::Impl {
+                   Frontend::EmuWindow* secondary_window)
+         : system{system}, memory{system.Memory()},
+           debug_context{Pica::g_debug_context}, pica{memory, debug_context},
+-          renderer{VideoCore::CreateRenderer(emu_window, secondary_window, pica, system)},
++          pica_draw{GPU::SplitWanted() ? std::make_unique<Pica::PicaCore>(memory, debug_context)
++                                       : nullptr},
++          renderer{VideoCore::CreateRenderer(emu_window, secondary_window, pica, system,
++                                             pica_draw.get())},
+           rasterizer{renderer->Rasterizer()},
+           sw_blitter{std::make_unique<SwRenderer::SwBlitter>(memory, rasterizer)} {}
+     ~Impl() = default;
+diff --git a/src/video_core/pica/dirty_regs.h b/src/video_core/pica/dirty_regs.h
+index e388173..b74f6d3 100644
+--- a/src/video_core/pica/dirty_regs.h
++++ b/src/video_core/pica/dirty_regs.h
+@@ -71,6 +71,12 @@ union DirtyRegs {
+     void Reset() {
+         qwords.fill(0ULL);
+     }
++    /// GammaOS: adds another table's bits (the draw stage merges what the walker marked).
++    void Merge(const DirtyRegs& other) {
++        for (std::size_t i = 0; i < qwords.size(); i++) {
++            qwords[i] |= other.qwords[i];
++        }
++    }
+ 
+     bool CheckClipping() const {
+         // Checks if GPUREG_FRAGOP_CLIP or GPUREG_FRAGOP_CLIP_DATAi are dirty
+diff --git a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
+index 9bfab27..4e6f115 100644
+--- a/src/video_core/pica/pica_core.cpp
++++ b/src/video_core/pica/pica_core.cpp
+@@ -137,6 +137,31 @@ void PicaCore::BindRasterizer(VideoCore::RasterizerInterface* rasterizer) {
+     this->rasterizer = rasterizer;
+ }
+ 
++// GammaOS: a chained list the submit-time replay did not copy, read from guest memory into a
++// private buffer. The game may be rewriting the list (its ring launchers are patched in place
++// to point at the next piece), so the bytes are read until two reads agree; a list outside
++// memory ends the chain (size 0). The two buffers alternate: the copy of the next list is
++// taken while the current list (possibly the other buffer) is still being processed.
++const u8* PicaCore::LiveChainCopy(PAddr addr, u32& size) {
++    const auto [src, avail] = memory.GetPhysicalSpan(addr);
++    if (!src || avail == 0) {
++        size = 0;
++        return nullptr;
++    }
++    size = static_cast<u32>(std::min<std::size_t>(size, avail));
++    auto& buf = chain_live[chain_live_next];
++    chain_live_next ^= 1;
++    buf.resize(size);
++    std::memcpy(buf.data(), src, size);
++    for (int tries = 0; tries < 8; tries++) {
++        if (std::memcmp(buf.data(), src, size) == 0) {
++            break;
++        }
++        std::memcpy(buf.data(), src, size);
++    }
++    return buf.data();
++}
++
+ void PicaCore::SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt) {
+     this->signal_interrupt = signal_interrupt;
+ }
+@@ -413,6 +438,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+             LOG_ERROR(HW_GPU, "Invalid GS program offset {} count {}", offset, count);
+         } else {
+             gs_setup.UpdateProgramCodeRange(offset, values, count);
++            gs_program_gen++;
+             offset += count;
+         }
+         break;
+@@ -430,6 +456,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+             LOG_ERROR(HW_GPU, "Invalid GS swizzle pattern offset {} count {}", offset, count);
+         } else {
+             gs_setup.UpdateSwizzleDataRange(offset, values, count);
++            gs_program_gen++;
+             offset += count;
+         }
+         break;
+@@ -465,9 +492,11 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+             LOG_ERROR(HW_GPU, "Invalid VS program offset {} count {}", offset, count);
+         } else {
+             vs_setup.UpdateProgramCodeRange(offset, values, count);
++            vs_program_gen++;
+             if (!regs.internal.pipeline.gs_unit_exclusive_configuration &&
+                 regs.internal.pipeline.use_gs == PipelineRegs::UseGS::No) {
+                 gs_setup.UpdateProgramCodeRange(offset, values, count);
++                gs_program_gen++;
+             }
+             offset += count;
+         }
+@@ -486,9 +515,11 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+             LOG_ERROR(HW_GPU, "Invalid VS swizzle pattern offset {} count {}", offset, count);
+         } else {
+             vs_setup.UpdateSwizzleDataRange(offset, values, count);
++            vs_program_gen++;
+             if (!regs.internal.pipeline.gs_unit_exclusive_configuration &&
+                 regs.internal.pipeline.use_gs == PipelineRegs::UseGS::No) {
+                 gs_setup.UpdateSwizzleDataRange(offset, values, count);
++                gs_program_gen++;
+             }
+             offset += count;
+         }
+@@ -649,7 +680,23 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+         const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
+         u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
+         const u32* copy = chained_copy_lookup ? chained_copy_lookup(addr, size) : nullptr;
+-        const u8* head = memory.GetPhysicalPointer(addr);
++        // The consistency-checked copy is for the GPU worker split, where the walker runs ahead
++        // of the game's writes (it copies and compares every chained list: about 1 ms a frame of
++        // worker time on Kirby, 1.7 fps with the single worker, which reads chains in place as it
++        // always did). persist.gammaos.azahar_nano.async_gpu_live_copy=1 forces it on.
++        static const bool live_copy_prop = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("persist.gammaos.azahar_nano.async_gpu_live_copy", v);
++            return v[0] == '1';
++        }();
++        const bool consistent = static_cast<bool>(draw_sink) || live_copy_prop;
++        // A self-triggering list is the game's ring tail waiting for the CPU to link the next
++        // piece: give the CPU the core instead of spinning at full speed.
++        if (consistent && addr == cmd_list.addr && !copy) {
++            sched_yield();
++        }
++        const u8* head = copy ? reinterpret_cast<const u8*>(copy)
++                        : consistent ? LiveChainCopy(addr, size) : memory.GetPhysicalPointer(addr);
+         // GammaOS diagnostics (sys.gammaos.azahar_nano.gx_log=1, polled): the chain the worker
+         // follows, to compare with the submit-time replay.
+         {
+@@ -676,7 +723,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+         if (track_drawn_targets && TrackRightEyeDraw()) [[unlikely]] {
+             break;
+         }
+-        DrawArrays(is_indexed);
++        if (draw_sink) {
++            draw_sink(is_indexed);
++        } else {
++            DrawArrays(is_indexed);
++        }
+         break;
+     }
+ 
+@@ -718,6 +769,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+             LOG_ERROR(HW_GPU, "Invalid GS program offset {}", offset);
+         } else {
+             gs_setup.UpdateProgramCode(offset, value);
++            gs_program_gen++;
+             offset++;
+         }
+         break;
+@@ -736,6 +788,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+             LOG_ERROR(HW_GPU, "Invalid GS swizzle pattern offset {}", offset);
+         } else {
+             gs_setup.UpdateSwizzleData(offset, value);
++            gs_program_gen++;
+             offset++;
+         }
+         break;
+@@ -798,9 +851,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+             LOG_ERROR(HW_GPU, "Invalid VS program offset {}", offset);
+         } else {
+             vs_setup.UpdateProgramCode(offset, value);
++            vs_program_gen++;
+             if (!regs.internal.pipeline.gs_unit_exclusive_configuration &&
+                 regs.internal.pipeline.use_gs == PipelineRegs::UseGS::No) {
+                 gs_setup.UpdateProgramCode(offset, value);
++                gs_program_gen++;
+             }
+             offset++;
+         }
+@@ -820,9 +875,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+             LOG_ERROR(HW_GPU, "Invalid VS swizzle pattern offset {}", offset);
+         } else {
+             vs_setup.UpdateSwizzleData(offset, value);
++            vs_program_gen++;
+             if (!regs.internal.pipeline.gs_unit_exclusive_configuration &&
+                 regs.internal.pipeline.use_gs == PipelineRegs::UseGS::No) {
+                 gs_setup.UpdateSwizzleData(offset, value);
++                gs_program_gen++;
+             }
+             offset++;
+         }
+@@ -1053,6 +1110,12 @@ void PicaCore::SubmitImmediate(u32 value) {
+     }
+ 
+     // We formed a vertex, flush.
++    if (immediate_sink) {
++        immediate_sink(immediate.input_vertex, immediate.reset_geometry_pipeline);
++        immediate.reset_geometry_pipeline = false;
++        immediate.current_attribute = 0;
++        return;
++    }
+     DrawImmediate();
+ }
+ 
+diff --git a/src/video_core/pica/pica_core.h b/src/video_core/pica/pica_core.h
+index d6bbfb0..eb23a31 100644
+--- a/src/video_core/pica/pica_core.h
++++ b/src/video_core/pica/pica_core.h
+@@ -119,6 +119,41 @@ public:
+ 
+     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
+ 
++    /// GammaOS GPU worker split: when set, a draw trigger goes to the sink instead of drawing
++    /// here (the GPU mirrors this core's state into the draw stage's core and draws there).
++    void SetDrawSink(std::function<void(bool)> sink) {
++        draw_sink = std::move(sink);
++    }
++    void SetCmdListSerial(u64 serial) {
++        cmd_list_serial = serial;
++    }
++    /// GammaOS GPU worker split: the draw stage's core draws with the state the walker mirrored.
++    void DrawMirrored(bool is_indexed) {
++        DrawArrays(is_indexed);
++    }
++    /// GammaOS GPU worker split: an immediate mode vertex the walker completed, drawn here.
++    void DrawImmediateMirrored(const AttributeBuffer& vertex, bool reset_geometry_pipeline) {
++        immediate.input_vertex = vertex;
++        immediate.reset_geometry_pipeline = reset_geometry_pipeline;
++        DrawImmediate();
++    }
++    /// GammaOS GPU worker split: the primitive assembler follows the mirrored topology register
++    /// (the walker handled the register write, this core never saw it).
++    void SyncPrimitiveAssembler() {
++        const auto topology = regs.internal.pipeline.triangle_topology.Value();
++        if (primitive_assembler.GetTopology() != topology) {
++            primitive_assembler.Reconfigure(topology);
++        }
++    }
++    /// GammaOS GPU worker split: when set, a completed immediate mode vertex goes to the sink
++    /// (with the pending geometry pipeline reset) instead of being drawn here.
++    void SetImmediateSink(std::function<void(const AttributeBuffer&, bool)> sink) {
++        immediate_sink = std::move(sink);
++    }
++    /// GammaOS: bumped at every vertex or geometry shader program or swizzle write, so the
++    /// draw stage copies the program only when it changed.
++    u32 vs_program_gen = 0;
++    u32 gs_program_gen = 0;
+ 
+     /// GammaOS: forgets the state kept between command lists (skip learning),
+     /// for a save state load.
+@@ -464,6 +499,14 @@ private:
+     CommandList cmd_list;
+     u64 cmd_list_serial = 0;
+     ChainedCopyLookup chained_copy_lookup;
++    std::function<void(bool)> draw_sink;
++    /// GammaOS: a chained list read from guest memory is copied with a consistency check
++    /// (the game rewrites its ring launchers in place while the GPU follows them); two
++    /// buffers, since the copy of the next list is made while the current one is running.
++    std::array<std::vector<u8>, 2> chain_live{};
++    u32 chain_live_next = 0;
++    const u8* LiveChainCopy(PAddr addr, u32& size);
++    std::function<void(const AttributeBuffer&, bool)> immediate_sink;
+     std::unique_ptr<ShaderEngine> shader_engine;
+ };
+ 
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 02a91bd..37f0384 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -109,15 +109,17 @@ static bool IsLowRefreshRate() {
+ } // Anonymous namespace
+ 
+ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
+-                               Frontend::EmuWindow& window, Frontend::EmuWindow* secondary_window)
++                               Frontend::EmuWindow& window, Frontend::EmuWindow* secondary_window,
++                               Pica::PicaCore* draw_pica_)
+     : RendererBase{system, window, secondary_window}, memory{system.Memory()}, pica{pica_},
++      draw_pica{draw_pica_ ? *draw_pica_ : pica_},
+       instance{window, Settings::values.physical_device.GetValue()}, scheduler{instance},
+       renderpass_cache{instance, scheduler},
+       main_present_window{window, instance, scheduler, IsLowRefreshRate()},
+       vertex_buffer{instance, scheduler, vk::BufferUsageFlagBits::eVertexBuffer,
+                     VERTEX_BUFFER_SIZE},
+       update_queue{instance}, rasterizer{memory,
+-                                         pica,
++                                         draw_pica,
+                                          system.CustomTexManager(),
+                                          *this,
+                                          render_window,
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.h b/src/video_core/renderer_vulkan/renderer_vulkan.h
+index 1d47988..a18b597 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.h
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.h
+@@ -71,7 +71,8 @@ class RendererVulkan : public VideoCore::RendererBase {
+ 
+ public:
+     explicit RendererVulkan(Core::System& system, Pica::PicaCore& pica, Frontend::EmuWindow& window,
+-                            Frontend::EmuWindow* secondary_window);
++                            Frontend::EmuWindow* secondary_window,
++                            Pica::PicaCore* draw_pica = nullptr);
+     ~RendererVulkan() override;
+ 
+     [[nodiscard]] VideoCore::RasterizerInterface* Rasterizer() override {
+@@ -123,6 +124,8 @@ private:
+ private:
+     Memory::MemorySystem& memory;
+     Pica::PicaCore& pica;
++    /// GammaOS GPU worker split: the core the rasterizer draws from (pica when not split).
++    Pica::PicaCore& draw_pica;
+ 
+ #ifdef HAVE_LIBRETRO
+     LibRetroVKInstance instance;
+diff --git a/src/video_core/video_core.cpp b/src/video_core/video_core.cpp
+index e145626..398911f 100644
+--- a/src/video_core/video_core.cpp
++++ b/src/video_core/video_core.cpp
+@@ -24,7 +24,8 @@ namespace VideoCore {
+ 
+ std::unique_ptr<RendererBase> CreateRenderer(Frontend::EmuWindow& emu_window,
+                                              Frontend::EmuWindow* secondary_window,
+-                                             Pica::PicaCore& pica, Core::System& system) {
++                                             Pica::PicaCore& pica, Core::System& system,
++                                             Pica::PicaCore* draw_pica) {
+     const auto graphics_api = Settings::GetWorkingGraphicsAPI();
+     switch (graphics_api) {
+ #ifdef ENABLE_SOFTWARE_RENDERER
+@@ -39,7 +40,8 @@ std::unique_ptr<RendererBase> CreateRenderer(Frontend::EmuWindow& emu_window,
+             SDL_Init(SDL_INIT_VIDEO);
+         }
+ #endif // ENABLE_SDL2
+-        return std::make_unique<Vulkan::RendererVulkan>(system, pica, emu_window, secondary_window);
++        return std::make_unique<Vulkan::RendererVulkan>(system, pica, emu_window,
++                                                        secondary_window, draw_pica);
+ #endif
+ #ifdef ENABLE_OPENGL
+     case Settings::GraphicsAPI::OpenGL:
+@@ -52,7 +54,8 @@ std::unique_ptr<RendererBase> CreateRenderer(Frontend::EmuWindow& emu_window,
+ #ifdef ENABLE_OPENGL
+         return std::make_unique<OpenGL::RendererOpenGL>(system, pica, emu_window, secondary_window);
+ #elif ENABLE_VULKAN
+-        return std::make_unique<Vulkan::RendererVulkan>(system, pica, emu_window, secondary_window);
++        return std::make_unique<Vulkan::RendererVulkan>(system, pica, emu_window,
++                                                        secondary_window, draw_pica);
+ #elif ENABLE_SOFTWARE_RENDERER
+         return std::make_unique<SwRenderer::RendererSoftware>(system, pica, emu_window);
+ #else
+diff --git a/src/video_core/video_core.h b/src/video_core/video_core.h
+index 85a282c..9a596a5 100644
+--- a/src/video_core/video_core.h
++++ b/src/video_core/video_core.h
+@@ -24,6 +24,7 @@ class RendererBase;
+ 
+ std::unique_ptr<RendererBase> CreateRenderer(Frontend::EmuWindow& emu_window,
+                                              Frontend::EmuWindow* secondary_window,
+-                                             Pica::PicaCore& pica, Core::System& system);
++                                             Pica::PicaCore& pica, Core::System& system,
++                                             Pica::PicaCore* draw_pica = nullptr);
+ 
+ } // namespace VideoCore

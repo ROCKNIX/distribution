@@ -1,0 +1,93 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: fast forward mode in the core, audio follows its speed
+
+diff --git a/src/audio_core/dsp_interface.cpp b/src/audio_core/dsp_interface.cpp
+index 394a4f9..03bf4d3 100644
+--- a/src/audio_core/dsp_interface.cpp
++++ b/src/audio_core/dsp_interface.cpp
+@@ -6,6 +6,9 @@
+ #include <cstddef>
+ #include <vector>
+ #include "audio_core/dsp_interface.h"
++#include <string>
++#include <mutex>
++#include <cstring>
+ #include "audio_core/sink.h"
+ #include "audio_core/sink_details.h"
+ #include "common/assert.h"
+@@ -145,11 +148,14 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
+     // Determine if we should stretch based on the current emulation speed.
+     // TODO: Only activate audio stretching when emulation speed goes below 95% threshold
+     //       (see #2487) -OS
+-    if (performing_time_stretching && !enable_time_stretching) {
++    // Fast forward always stretches: the audio then plays at the emulation speed instead of
++    // piling up behind a 1x output.
++    const bool stretch = enable_time_stretching.load() || Settings::values.gammaos_fast_forward;
++    if (performing_time_stretching && !stretch) {
+         // If we just stopped stretching, flush the stretcher before returning to normal output.
+         flushing_time_stretcher = true;
+     }
+-    performing_time_stretching = enable_time_stretching.load();
++    performing_time_stretching = stretch;
+ 
+     std::size_t frames_written = 0;
+     if (performing_time_stretching) {
+diff --git a/src/audio_core/hle/hle.cpp b/src/audio_core/hle/hle.cpp
+index b3ac672..c554a50 100644
+--- a/src/audio_core/hle/hle.cpp
++++ b/src/audio_core/hle/hle.cpp
+@@ -495,14 +495,15 @@ void DspHle::Impl::AudioTickCallback(s64 cycles_late) {
+         interrupt_handler(InterruptType::Pipe, DspPipe::Audio);
+     }
+ 
+-    // Reschedule recurrent event
++    // Reschedule recurrent event. Fast forward keeps the emulated rate so the audio speeds up
++    // with the game instead of holding real time.
+     // GammaOS: the realtime audio scale is clamped to 0.25..4. A real slowdown stays well inside
+     // that; outside it the frame times come from a stall or a reset (a save state load, a pause,
+     // a long shader compile), and following them stretched or squeezed the audio tick up to a
+     // hundredfold (after a state load Kirby: Planet Robobot's audio thread spun and the game
+     // froze).
+     const double time_scale =
+-        Settings::values.enable_realtime_audio
++        Settings::values.enable_realtime_audio && !Settings::values.gammaos_fast_forward
+             ? std::clamp(Core::System::GetInstance().GetStableFrameTimeScale(), 0.25, 4.0)
+             : 1.0;
+     s64 adjusted_ticks = static_cast<s64>(audio_frame_ticks / time_scale - cycles_late);
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 5e0637e..077a6bb 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -602,6 +602,9 @@ struct Values {
+     // instead of a fragment shader depth write, so the GPU keeps early depth
+     // testing (hidden fragments are not shaded). Same depth values, same clipping.
+     bool gammaos_vertex_depth = false;
++    // GammaOS fast forward (azn_set_fast_forward): frames are presented at most about once per
++    // display period, so the swapchain's vsync does not cap the emulation speed.
++    bool gammaos_fast_forward = false;
+     bool gammaos_vd_keep_fs_depth = false;   // debug: vertex z rewrite but FS still writes depth
+     // GammaOS tweak: full-surface clears through a render pass with loadOp CLEAR
+     // instead of vkCmdClearColorImage (tile-based GPUs clear in on-chip memory).
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 8aea086..02a91bd 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -264,6 +264,18 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout&
+ 
+ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
+                                     bool flipped) {
++    // GammaOS fast forward: present at most about once per display period (the panel shows
++    // no more anyway); the frames in between are emulated and not presented. Each window
++    // keeps its own clock: the bottom screen presents right after the top in the same swap.
++    if (Settings::values.gammaos_fast_forward) {
++        static std::chrono::steady_clock::time_point last_present[2]{};
++        auto& last = last_present[&window == &main_present_window ? 0 : 1];
++        const auto now = std::chrono::steady_clock::now();
++        if (now - last < std::chrono::microseconds(15500)) {
++            return;
++        }
++        last = now;
++    }
+     if (hold_present) {
+         return;
+     }

@@ -1,0 +1,948 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: O(1) ready queue, idle cores and cheaper scheduling
+
+diff --git a/src/common/thread_queue_list.h b/src/common/thread_queue_list.h
+index cd7b267..1b88681 100644
+--- a/src/common/thread_queue_list.h
++++ b/src/common/thread_queue_list.h
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <deque>
+ #include <tuple>
+ #include <boost/serialization/deque.hpp>
+@@ -28,6 +29,7 @@ struct ThreadQueueList {
+ 
+     // Number of priority levels. (Valid levels are [0..NUM_QUEUES).)
+     static constexpr Priority NUM_QUEUES = N;
++    static_assert(N <= 64, "the non-empty mask has one bit per level");
+ 
+     ThreadQueueList() {
+         first = nullptr;
+@@ -45,57 +47,46 @@ struct ThreadQueueList {
+         return -1;
+     }
+ 
++    // GammaOS: the first non-empty level comes from a bit mask instead of a walk over the
++    // linked levels' deques (the scheduler asks on every run loop pass, 20000 times a second
++    // in Kirby: Planet Robobot). The linked list stays for the save state format; the mask
++    // covers exactly the levels the walk would visit (linked ones) that hold threads, and the
++    // links are in ascending level order, so the lowest set bit is the walk's answer.
+     [[nodiscard]] T get_first() const {
+-        const Queue* cur = first;
+-        while (cur != nullptr) {
+-            if (!cur->data.empty()) {
+-                return cur->data.front();
+-            }
+-            cur = cur->next_nonempty;
++        if (nonempty == 0) {
++            return T();
+         }
+-
+-        return T();
++        return queues[std::countr_zero(nonempty)].data.front();
+     }
+ 
+     std::pair<Priority, T> pop_first() {
+-        Queue* cur = first;
+-        while (cur != nullptr) {
+-            if (!cur->data.empty()) {
+-                auto tmp = std::move(cur->data.front());
+-                cur->data.pop_front();
+-                Priority prio = static_cast<Priority>(ToIndex(cur));
+-                return {prio, tmp};
+-            }
+-            cur = cur->next_nonempty;
++        if (nonempty == 0) {
++            return {Priority(), T()};
+         }
+-
+-        return {Priority(), T()};
++        return pop_level(static_cast<Priority>(std::countr_zero(nonempty)));
+     }
+ 
+     std::pair<Priority, T> pop_first_better(Priority priority) {
+-        Queue* cur = first;
+-        Queue* stop = &queues[priority];
+-        while (cur < stop) {
+-            if (!cur->data.empty()) {
+-                auto tmp = std::move(cur->data.front());
+-                cur->data.pop_front();
+-                Priority prio = static_cast<Priority>(ToIndex(cur));
+-                return {prio, tmp};
+-            }
+-            cur = cur->next_nonempty;
++        if (nonempty == 0) {
++            return {Priority(), T()};
+         }
+-
+-        return {Priority(), T()};
++        const auto level = static_cast<Priority>(std::countr_zero(nonempty));
++        if (level >= priority) {
++            return {Priority(), T()};
++        }
++        return pop_level(level);
+     }
+ 
+     void push_front(Priority priority, const T& thread_id) {
+         Queue* cur = &queues[priority];
+         cur->data.push_front(thread_id);
++        update_mask(priority);
+     }
+ 
+     void push_back(Priority priority, const T& thread_id) {
+         Queue* cur = &queues[priority];
+         cur->data.push_back(thread_id);
++        update_mask(priority);
+     }
+ 
+     void move(const T& thread_id, Priority old_priority, Priority new_priority) {
+@@ -108,6 +99,7 @@ struct ThreadQueueList {
+         Queue* const cur = &queues[priority];
+         const auto iter = std::remove(cur->data.begin(), cur->data.end(), thread_id);
+         cur->data.erase(iter, cur->data.end());
++        update_mask(priority);
+     }
+ 
+     void rotate(Priority priority) {
+@@ -122,6 +114,7 @@ struct ThreadQueueList {
+     void clear() {
+         queues.fill(Queue());
+         first = nullptr;
++        nonempty = 0;
+     }
+ 
+     [[nodiscard]] bool empty(Priority priority) const {
+@@ -131,8 +124,10 @@ struct ThreadQueueList {
+ 
+     void prepare(Priority priority) {
+         Queue* cur = &queues[priority];
+-        if (cur->next_nonempty == UnlinkedTag())
++        if (cur->next_nonempty == UnlinkedTag()) {
+             link(priority);
++            update_mask(priority);
++        }
+     }
+ 
+ private:
+@@ -148,6 +143,24 @@ private:
+         return reinterpret_cast<Queue*>(1);
+     }
+ 
++    void update_mask(Priority priority) {
++        const Queue& q = queues[priority];
++        const u64 bit = u64{1} << priority;
++        if (q.next_nonempty != UnlinkedTag() && !q.data.empty()) {
++            nonempty |= bit;
++        } else {
++            nonempty &= ~bit;
++        }
++    }
++
++    std::pair<Priority, T> pop_level(Priority level) {
++        Queue& q = queues[level];
++        auto tmp = std::move(q.data.front());
++        q.data.pop_front();
++        update_mask(level);
++        return {level, tmp};
++    }
++
+     void link(Priority priority) {
+         Queue* cur = &queues[priority];
+ 
+@@ -165,6 +178,8 @@ private:
+ 
+     // The first queue that's ever been used.
+     Queue* first;
++    // GammaOS: bit p set when level p is linked and holds threads (not saved: rebuilt on load).
++    u64 nonempty = 0;
+     // The priority level queues of thread ids.
+     std::array<Queue, NUM_QUEUES> queues;
+ 
+@@ -210,6 +225,10 @@ private:
+             queues[i].next_nonempty = ToPointer(idx);
+             ar >> queues[i].data;
+         }
++        nonempty = 0;
++        for (Priority i = 0; i < NUM_QUEUES; i++) {
++            update_mask(i);
++        }
+     }
+ 
+     BOOST_SERIALIZATION_SPLIT_MEMBER()
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 170bc6b..78b5ba3 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -342,6 +342,12 @@ std::shared_ptr<Memory::PageTable> ARM_Dynarmic::GetPageTable() const {
+ }
+ 
+ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
++    // GammaOS: the kernel sets the page table on every run slice; when it is the one already
++    // in use, saving and reloading the whole context changes nothing (Kirby: Planet Robobot
++    // runs ~22000 slices a second, 5% of the emulation thread here).
++    if (jit && page_table == current_page_table) {
++        return;
++    }
+     current_page_table = page_table;
+     ThreadContext ctx{};
+     if (jit) {
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index bece37d..34531c8 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -136,6 +136,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+     if (gpu) {
+         gpu->AsyncPoll();
+     }
++
+ #ifdef ENABLE_GDBSTUB
+     if (GDBStub::IsServerEnabled()) {
+         // The break flag is only set if GDB is connected,
+@@ -149,15 +150,33 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+ 
+     ProcessPendingWork();
+ 
++    // GammaOS slice_fast (persist.gammaos.azahar_nano.slice_fast, 1 on / 0 off, default off; needs
++    // idle_cores): the run loop pass for a game that runs threads on the first core only. The
++    // signal mutex is taken only when SendSignal flagged a signal, and the timers of the cores
++    // with no threads and nothing scheduled are parked (Timing::ParkTimers) instead of being
++    // advanced, sliced and idled every pass: each pass visits the first core alone and stays on
++    // it (no switch to the last core at the end). A thread created on a parked core, an event
++    // scheduled on one, the async GPU worker or a save state operation
++    // unpark them first, at the point of the pass where the full visits would have continued.
++    static const bool slice_fast =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.slice_fast", false);
++
+     Signal signal{Signal::None};
+     u32 param{};
+-    {
++    if (!slice_fast || signal_pending.load(std::memory_order_acquire)) {
+         std::scoped_lock lock{signal_mutex};
+         if (current_signal != Signal::None) {
+             signal = current_signal;
+             param = signal_param;
+             current_signal = Signal::None;
+         }
++        signal_pending.store(false, std::memory_order_relaxed);
++    }
++    // Save states read and write every timer: write the parked ones back first.
++    if (timing && timing->AnyParked() &&
++        (signal != Signal::None || save_state_request_status != SaveStateStatus::NONE)) {
++        timing->SnapshotParkLead();
++        timing->UnparkTimers(false);
+     }
+     switch (signal) {
+     case Signal::Reset: {
+@@ -264,6 +283,134 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         return ResultStatus::ErrorSavestate;
+     }
+ 
++    // GammaOS: a core no thread was ever created on and with nothing scheduled on its timer
++    // (the two extra New 3DS cores, usually the system core too) only needs its timer kept
++    // in step: switching the kernel to it, rescheduling its empty thread list and idling it
++    // cost about half of every pass, and Kirby: Planet Robobot makes 18000 passes a second.
++    // The last core's state is restored at the end of the pass, as if it had been visited.
++    // persist.gammaos.azahar_nano.idle_cores=0 visits every core; default Mali only.
++    static const bool skip_idle_cores =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.idle_cores");
++    const auto core_is_idle = [this](const std::shared_ptr<ARM_Interface>& core) {
++        return skip_idle_cores && !(gpu && gpu->AsyncPending()) &&
++               kernel->GetThreadManager(core->GetID()).GetThreadList().empty() &&
++               core->GetTimer().HasNoEvents();
++    };
++
++    // The two loops of a pass with all cores at the same time, one core at a time: advance (fire
++    // the due events, pick the thread, find the slice every core can run) and run.
++    s64 max_slice = Timing::MAX_SLICE_LENGTH;
++    bool last_core_skipped = false;
++    const auto visit_advance = [&](const std::shared_ptr<ARM_Interface>& cpu_core) {
++        if (core_is_idle(cpu_core)) {
++            cpu_core->GetTimer().Advance();
++            max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
++            return;
++        }
++        running_core = cpu_core.get();
++        kernel->SetRunningCPU(running_core);
++        cpu_core->GetTimer().Advance();
++        cpu_core->PrepareReschedule();
++        kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
++        max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
++    };
++    const auto visit_run = [&](const std::shared_ptr<ARM_Interface>& cpu_core) {
++        if (core_is_idle(cpu_core)) {
++            // What the full visit below does for a core with no current thread.
++            cpu_core->GetTimer().SetNextSlice(max_slice);
++            const auto start_ticks = cpu_core->GetTimer().GetTicks();
++            cpu_core->GetTimer().Idle();
++            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
++            last_core_skipped = true;
++            return;
++        }
++        last_core_skipped = false;
++        cpu_core->GetTimer().SetNextSlice(max_slice);
++        auto start_ticks = cpu_core->GetTimer().GetTicks();
++        LOG_TRACE(Core_ARM11, "Core {} running for {} ticks", cpu_core->GetID(),
++                  cpu_core->GetTimer().GetDowncount());
++        running_core = cpu_core.get();
++        kernel->SetRunningCPU(running_core);
++        // If we don't have a currently active thread then don't execute instructions,
++        // instead advance to the next event and try to yield to the next thread
++        Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
++        if (thread == nullptr) {
++            LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
++            // GammaOS async GPU: the wait for the host worker is not emulated time; when it
++            // delivered an interrupt a thread may be ready, so the clock does not skip ahead.
++            if (!(gpu && gpu->AsyncPending() && gpu->AsyncWaitProgress())) {
++                cpu_core->GetTimer().Idle();
++            }
++            PrepareReschedule();
++        } else {
++            // In the rare case the break flag is set (due to exception thrown)
++            // there is probably no need to adjust the timer accordingly.
++            const bool parked = timing->AnyParked();
++            if (parked) {
++                timing->SetParkLeadRunning(true);
++            }
++            ExecuteCore(*cpu_core, thread, tight_loop);
++            if (parked) {
++                timing->SetParkLeadRunning(false);
++            }
++        }
++        max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
++        Reschedule();
++    };
++    const auto switch_to_last_core = [&] {
++        running_core = cpu_cores.back().get();
++        kernel->SetRunningCPU(running_core);
++    };
++
++    // GammaOS slice_fast: the pass with the other cores parked.
++    const auto park_allowed = [&] {
++        return slice_fast && skip_idle_cores &&
++               !(gpu && gpu->AsyncActive()) &&
++               save_state_request_status == SaveStateStatus::NONE;
++    };
++    const auto park_dirty = [&] {
++        return timing->ParkDirty() || kernel->thread_list_epoch != gamma_park_thread_epoch;
++    };
++    bool fast_pass = false;
++    if (timing->AnyParked()) {
++        timing->SnapshotParkLead();
++        const auto& lead = cpu_cores[0];
++        if (!park_allowed() || park_dirty() || core_is_idle(lead)) {
++            timing->UnparkTimers(false);
++        } else {
++            fast_pass = true;
++            // Nothing to bring up to the global time (the first loop below): the parked cores
++            // are at the lead's time, which is the global time.
++            visit_advance(lead);
++            if (park_dirty()) {
++                // The lead's events gave a parked core work: the rest of the pass as usual.
++                timing->UnparkTimers(false);
++                for (std::size_t i = 1; i < cpu_cores.size(); i++) {
++                    visit_advance(cpu_cores[i]);
++                }
++                for (const auto& cpu_core : cpu_cores) {
++                    visit_run(cpu_core);
++                }
++                if (last_core_skipped) {
++                    switch_to_last_core();
++                }
++            } else {
++                visit_run(lead);
++                if (park_dirty()) {
++                    // Work for a parked core while the lead ran: visit the others now.
++                    timing->UnparkTimers(true);
++                    for (std::size_t i = 1; i < cpu_cores.size(); i++) {
++                        visit_run(cpu_cores[i]);
++                    }
++                    if (last_core_skipped) {
++                        switch_to_last_core();
++                    }
++                }
++            }
++        }
++    }
++
++    if (!fast_pass) {
+     // All cores should have executed the same amount of ticks. If this is not the case an event was
+     // scheduled with a cycles_into_future smaller then the current downcount.
+     // So we have to get those cores to the same global time first
+@@ -315,39 +462,42 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         // Now all cores are at the same global time. So we will run them one after the other
+         // with a max slice that is the minimum of all max slices of all cores
+         // TODO: Make special check for idle since we can easily revert the time of idle cores
+-        s64 max_slice = Timing::MAX_SLICE_LENGTH;
+         for (const auto& cpu_core : cpu_cores) {
+-            running_core = cpu_core.get();
+-            kernel->SetRunningCPU(running_core);
+-            cpu_core->GetTimer().Advance();
+-            cpu_core->PrepareReschedule();
+-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
+-            max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
++            visit_advance(cpu_core);
+         }
+-        for (auto& cpu_core : cpu_cores) {
+-            cpu_core->GetTimer().SetNextSlice(max_slice);
+-            auto start_ticks = cpu_core->GetTimer().GetTicks();
+-            LOG_TRACE(Core_ARM11, "Core {} running for {} ticks", cpu_core->GetID(),
+-                      cpu_core->GetTimer().GetDowncount());
+-            running_core = cpu_core.get();
+-            kernel->SetRunningCPU(running_core);
+-            // If we don't have a currently active thread then don't execute instructions,
+-            // instead advance to the next event and try to yield to the next thread
+-            Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
+-            if (thread == nullptr) {
+-                LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
+-                cpu_core->GetTimer().Idle();
+-                PrepareReschedule();
+-            } else {
+-                // In the rare case the break flag is set (due to exception thrown)
+-                // there is probably no need to adjust the timer accordingly.
+-                ExecuteCore(*cpu_core, thread, tight_loop);
++        for (const auto& cpu_core : cpu_cores) {
++            visit_run(cpu_core);
++        }
++        // GammaOS slice_fast: park the idle cores when only the first one has work (it stays
++        // the running core: no switch to the last one).
++        bool parked_now = false;
++        if (park_allowed() && cpu_cores.size() > 1 && running_core == cpu_cores[0].get() &&
++            !core_is_idle(cpu_cores[0])) {
++            u32 mask = 0;
++            bool all_idle = true;
++            for (std::size_t i = 1; i < cpu_cores.size() && all_idle; i++) {
++                all_idle = core_is_idle(cpu_cores[i]);
++                mask |= 1u << i;
++            }
++            if (all_idle && timing->ParkTimers(0, mask)) {
++                gamma_park_thread_epoch = kernel->thread_list_epoch;
++                parked_now = true;
++                // Each park follows an unpark: a count that keeps growing means the fast pass
++                // rarely holds.
++                static u32 parks = 0;
++                if ((++parks & (parks - 1)) == 0) {
++                    LOG_INFO(Core, "slice_fast: idle cores parked (mask {:x}), {} times", mask,
++                             parks);
++                }
+             }
+-            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
+-            Reschedule();
+         }
++        if (last_core_skipped && !parked_now) {
++            switch_to_last_core();
++        }
++    }
+     }
+ 
++
+     return status;
+ }
+ 
+@@ -388,6 +538,7 @@ bool System::SendSignal(System::Signal signal, u32 param) {
+     }
+     current_signal = signal;
+     signal_param = param;
++    signal_pending.store(true, std::memory_order_release);
+     return true;
+ }
+ 
+diff --git a/src/core/core.h b/src/core/core.h
+index 240c6f1..3d6122f 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -254,6 +254,8 @@ public:
+     /// GammaOS JIT warm-up: compile the blocks saved by earlier sessions (all cores)
+     void GammaJitWarm(bool after_load = false);
+     /// GammaOS JIT warm-up: merge the currently compiled blocks into the saved lists
++    /// Saves the JIT warm-up lists; background: the periodic save (the merge and the file
++    /// write run on a worker thread).
+     void GammaJitSave(bool background = false);
+     /// GammaOS JIT warm-up: compile pending saved blocks until the given time (called
+     /// from the frame pacer's idle wait, never while the JIT executes)
+@@ -594,6 +596,11 @@ private:
+     std::mutex signal_mutex;
+     Signal current_signal;
+     u32 signal_param;
++    /// GammaOS slice_fast: set with current_signal, so the run loop takes the mutex only when a
++    /// signal waits.
++    std::atomic<bool> signal_pending{false};
++    /// GammaOS slice_fast: kernel thread_list_epoch when the idle cores' timers were parked.
++    u32 gamma_park_thread_epoch = 0;
+ 
+     std::function<bool()> mic_permission_func;
+     bool mic_permission_granted = false;
+diff --git a/src/core/core_timing.cpp b/src/core/core_timing.cpp
+index 0d25069..6417ee8 100644
+--- a/src/core/core_timing.cpp
++++ b/src/core/core_timing.cpp
+@@ -85,6 +85,9 @@ void Timing::ScheduleEvent(s64 cycles_into_future, const TimingEventType* event_
+ 
+         timer->ts_queue.Push(Event{static_cast<s64>(timer->GetTicks() + cycles_into_future), 0,
+                                    user_data, event_type});
++        if (timer->park_lead) [[unlikely]] {
++            park_dirty.store(true, std::memory_order_release);
++        }
+     } else {
+         s64 timeout = timer->GetTicks() + cycles_into_future;
+         if (current_timer == timer) {
+@@ -98,15 +101,88 @@ void Timing::ScheduleEvent(s64 cycles_into_future, const TimingEventType* event_
+         } else {
+             timer->ts_queue.Push(Event{static_cast<s64>(timer->GetTicks() + cycles_into_future), 0,
+                                        user_data, event_type});
++            if (timer->park_lead) [[unlikely]] {
++                park_dirty.store(true, std::memory_order_release);
++            }
++        }
++    }
++}
++
++bool Timing::ParkTimers(std::size_t lead, u32 mask) {
++    if (park_mask != 0 || lead >= timers.size() || (mask & (1u << lead)) != 0 ||
++        (mask >> timers.size()) != 0) {
++        return false;
++    }
++    const Timer& l = *timers[lead];
++    if (l.is_timer_sane) {
++        return false;
++    }
++    // A core the run loop visits as idle after the lead ends each pass with the lead's slice
++    // start, the lead's executed ticks as its slice and nothing left to count down.
++    const s64 lead_executed = l.slice_length - l.downcount;
++    for (std::size_t i = 0; i < timers.size(); i++) {
++        if (!(mask & (1u << i))) {
++            continue;
++        }
++        const Timer& t = *timers[i];
++        if (i < lead || &t == current_timer || t.is_timer_sane || !t.HasNoEvents() ||
++            t.executed_ticks != l.executed_ticks || t.slice_length != lead_executed ||
++            t.downcount != 0 || t.idled_cycles != static_cast<u64>(lead_executed) ||
++            t.cpu_clock_scale != l.cpu_clock_scale) {
++            return false;
++        }
++    }
++    park_lead_id = lead;
++    park_lead_running = false;
++    park_dirty.store(false, std::memory_order_relaxed);
++    for (std::size_t i = 0; i < timers.size(); i++) {
++        if (mask & (1u << i)) {
++            timers[i]->park_lead_running = &park_lead_running;
++            timers[i]->park_lead = &l;
++        }
++    }
++    park_mask = mask;
++    return true;
++}
++
++void Timing::SnapshotParkLead() {
++    const Timer& l = *timers[park_lead_id];
++    park_snap_executed = l.executed_ticks;
++    park_snap_slice = l.slice_length - l.downcount;
++}
++
++void Timing::UnparkTimers(bool advanced) {
++    for (std::size_t i = 0; i < timers.size(); i++) {
++        if (!(park_mask & (1u << i))) {
++            continue;
+         }
++        Timer& t = *timers[i];
++        t.park_lead = nullptr;
++        t.park_lead_running = nullptr;
++        if (advanced) {
++            // After its own Advance: the slice start moved on, nothing counted yet.
++            t.executed_ticks = park_snap_executed + park_snap_slice;
++            t.slice_length = 0;
++            t.idled_cycles = 0;
++        } else {
++            // As the idle visit of the previous pass left it.
++            t.executed_ticks = park_snap_executed;
++            t.slice_length = park_snap_slice;
++            t.idled_cycles = static_cast<u64>(park_snap_slice);
++        }
++        t.downcount = 0;
++        t.is_timer_sane = false;
+     }
++    park_mask = 0;
++    park_lead_running = false;
+ }
+ 
+-void Timing::UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t user_data) {
++bool Timing::UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t user_data) {
+     if (event_queue_locked) {
+-        return;
++        return false;
+     }
+-    for (auto timer : timers) {
++    bool removed = false;
++    for (auto& timer : timers) {
+         auto itr = std::remove_if(
+             timer->event_queue.begin(), timer->event_queue.end(),
+             [&](const Event& e) { return e.type == event_type && e.user_data == user_data; });
+@@ -115,16 +191,18 @@ void Timing::UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t u
+         if (itr != timer->event_queue.end()) {
+             timer->event_queue.erase(itr, timer->event_queue.end());
+             std::make_heap(timer->event_queue.begin(), timer->event_queue.end(), std::greater<>());
++            removed = true;
+         }
+     }
+     // TODO:remove events from ts_queue
++    return removed;
+ }
+ 
+ void Timing::RemoveEvent(const TimingEventType* event_type) {
+     if (event_queue_locked) {
+         return;
+     }
+-    for (auto timer : timers) {
++    for (auto& timer : timers) {
+         auto itr = std::remove_if(timer->event_queue.begin(), timer->event_queue.end(),
+                                   [&](const Event& e) { return e.type == event_type; });
+ 
+@@ -168,6 +246,13 @@ Timing::Timer::~Timer() {
+ }
+ 
+ u64 Timing::Timer::GetTicks() const {
++    if (park_lead) [[unlikely]] {
++        // GammaOS slice_fast: a parked core's time is the lead's at the end of the lead's last
++        // completed run, or the start of its current slice while it runs (what the skipped
++        // visits would have left, see Timing::ParkTimers).
++        return *park_lead_running ? static_cast<u64>(park_lead->executed_ticks)
++                                  : park_lead->GetTicks();
++    }
+     u64 ticks = static_cast<u64>(executed_ticks);
+     if (!is_timer_sane) {
+         ticks += slice_length - downcount;
+diff --git a/src/core/core_timing.h b/src/core/core_timing.h
+index 7a69afb..5b6c46c 100644
+--- a/src/core/core_timing.h
++++ b/src/core/core_timing.h
+@@ -17,6 +17,7 @@
+  *   ScheduleEvent(periodInCycles - cyclesLate, callback, "whatever")
+  */
+ 
++#include <atomic>
+ #include <chrono>
+ #include <functional>
+ #include <limits>
+@@ -207,6 +208,16 @@ public:
+ 
+         void MoveEvents();
+ 
++        /// GammaOS: nothing scheduled on this timer (and nothing queued by other threads).
++        bool HasNoEvents() const {
++            return event_queue.empty() && ts_queue.Empty();
++        }
++
++        /// GammaOS (slice_fast): parked by Timing::ParkTimers.
++        bool IsParked() const {
++            return park_lead != nullptr;
++        }
++
+     private:
+         friend class Timing;
+         // The queue is a min-heap using std::make_heap/push_heap/pop_heap.
+@@ -236,6 +247,11 @@ public:
+         // under/overclocking the guest cpu
+         double cpu_clock_scale = 1.0;
+ 
++        // GammaOS (slice_fast, see Timing::ParkTimers): while set, this timer is not advanced by
++        // the run loop and its time reads as the lead timer's.
++        const Timer* park_lead = nullptr;
++        const bool* park_lead_running = nullptr;
++
+         template <class Archive>
+         void serialize(Archive& ar, const unsigned int) {
+             MoveEvents();
+@@ -265,7 +281,8 @@ public:
+                        std::size_t core_id = std::numeric_limits<std::size_t>::max(),
+                        bool thread_safe_mode = false);
+ 
+-    void UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t user_data);
++    /// GammaOS: true when at least one matching event was removed.
++    bool UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t user_data);
+ 
+     /// We only permit one event of each type in the queue at a time.
+     void RemoveEvent(const TimingEventType* event_type);
+@@ -293,6 +310,42 @@ public:
+     /// Generates a random tick count to seed the system tick timer with.
+     static s64 GenerateBaseTicks();
+ 
++    /**
++     * GammaOS (slice_fast, System::RunLoop): parks the timers in `mask`. A parked timer belongs
++     * to a core with no threads and nothing scheduled, that the run loop would only keep in step
++     * with the lead core (Advance, SetNextSlice, Idle every pass). While parked it is left alone
++     * and its time reads as the lead's; UnparkTimers writes back the state the passes would have
++     * left. Every timer in `mask` must be in the end-of-pass state of such a core (checked:
++     * returns false and parks nothing otherwise), the lead must come first in the run order.
++     */
++    bool ParkTimers(std::size_t lead, u32 mask);
++
++    bool AnyParked() const {
++        return park_mask != 0;
++    }
++
++    /// Something was scheduled on a parked timer since it was parked.
++    bool ParkDirty() const {
++        return park_dirty.load(std::memory_order_acquire);
++    }
++
++    /// The lead's state at the start of a pass (before its Advance), for UnparkTimers.
++    void SnapshotParkLead();
++
++    /**
++     * Writes back the parked timers' state and unparks them: as the end of the previous pass left
++     * it (advanced false: up to their own Advance in this pass's first loop), or as that Advance
++     * leaves it (advanced true: from then up to their own visit in the second loop). Uses the
++     * SnapshotParkLead values of this pass.
++     */
++    void UnparkTimers(bool advanced);
++
++    /// The lead core runs guest code (its time then reads as the start of its slice to parked
++    /// cores, which the run loop advances after it).
++    void SetParkLeadRunning(bool running) {
++        park_lead_running = running;
++    }
++
+ private:
+     // unordered_map stores each element separately as a linked list node so pointers to
+     // elements remain stable regardless of rehashes/resizing.
+@@ -305,6 +358,14 @@ private:
+     // destructor side effects.
+     bool event_queue_locked = false;
+ 
++    // GammaOS slice_fast (ParkTimers).
++    u32 park_mask = 0;
++    std::size_t park_lead_id = 0;
++    bool park_lead_running = false;
++    std::atomic<bool> park_dirty{false};
++    s64 park_snap_executed = 0;
++    s64 park_snap_slice = 0;
++
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int file_version) {
+         // event_types set during initialization of other things
+diff --git a/src/core/hle/kernel/kernel.cpp b/src/core/hle/kernel/kernel.cpp
+index 4826d54..9a16a27 100644
+--- a/src/core/hle/kernel/kernel.cpp
++++ b/src/core/hle/kernel/kernel.cpp
+@@ -67,7 +67,18 @@ std::shared_ptr<Process> KernelSystem::GetCurrentProcess() const {
+     return current_process;
+ }
+ 
+-void KernelSystem::SetCurrentProcess(std::shared_ptr<Process> process) {
++void KernelSystem::SetCurrentProcess(const std::shared_ptr<Process>& process) {
++    // GammaOS: called for every run slice; nothing to do when this process is already current
++    // and its page table is already the active one.
++    if (process == current_process &&
++        memory.GetCurrentPageTableRaw() == process->vm_manager.page_table.get()) {
++        // The running core may differ from the last one: make sure it uses this table too
++        // (cheap when it already does).
++        if (current_cpu != nullptr) {
++            current_cpu->SetPageTable(process->vm_manager.page_table);
++        }
++        return;
++    }
+     current_process = process;
+     SetCurrentMemoryPageTable(process->vm_manager.page_table);
+ }
+@@ -82,7 +93,7 @@ void KernelSystem::SetCurrentProcessForCPU(std::shared_ptr<Process> process, u32
+     }
+ }
+ 
+-void KernelSystem::SetCurrentMemoryPageTable(std::shared_ptr<Memory::PageTable> page_table) {
++void KernelSystem::SetCurrentMemoryPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
+     memory.SetCurrentPageTable(page_table);
+     if (current_cpu != nullptr) {
+         current_cpu->SetPageTable(page_table);
+@@ -97,7 +108,9 @@ void KernelSystem::SetCPUs(std::vector<std::shared_ptr<Core::ARM_Interface>> cpu
+ }
+ 
+ void KernelSystem::SetRunningCPU(Core::ARM_Interface* cpu) {
+-    if (current_process) {
++    // GammaOS: runs for every core twice per run loop pass; avoid reference count traffic
++    // when nothing changed.
++    if (current_process && stored_processes[current_cpu->GetID()] != current_process) {
+         stored_processes[current_cpu->GetID()] = current_process;
+     }
+     current_cpu = cpu;
+diff --git a/src/core/hle/kernel/kernel.h b/src/core/hle/kernel/kernel.h
+index 9431ee1..09d6167 100644
+--- a/src/core/hle/kernel/kernel.h
++++ b/src/core/hle/kernel/kernel.h
+@@ -317,10 +317,10 @@ public:
+     }
+ 
+     std::shared_ptr<Process> GetCurrentProcess() const;
+-    void SetCurrentProcess(std::shared_ptr<Process> process);
++    void SetCurrentProcess(const std::shared_ptr<Process>& process);
+     void SetCurrentProcessForCPU(std::shared_ptr<Process> process, u32 core_id);
+ 
+-    void SetCurrentMemoryPageTable(std::shared_ptr<Memory::PageTable> page_table);
++    void SetCurrentMemoryPageTable(const std::shared_ptr<Memory::PageTable>& page_table);
+ 
+     void SetCPUs(std::vector<std::shared_ptr<Core::ARM_Interface>> cpu);
+ 
+@@ -387,6 +387,10 @@ public:
+ 
+     Core::ARM_Interface* current_cpu = nullptr;
+ 
++    /// GammaOS (slice_fast): counts thread creations on any core, so the run loop notices a core
++    /// it parked getting a thread without looking at its thread list every pass.
++    u32 thread_list_epoch = 0;
++
+     Memory::MemorySystem& memory;
+ 
+     Core::Timing& timing;
+diff --git a/src/core/hle/kernel/thread.cpp b/src/core/hle/kernel/thread.cpp
+index 7908469..5e738a0 100644
+--- a/src/core/hle/kernel/thread.cpp
++++ b/src/core/hle/kernel/thread.cpp
+@@ -107,9 +107,23 @@ Thread* ThreadManager::GetCurrentThread() const {
+     return current_thread.get();
+ }
+ 
++// GammaOS: cheaper context switches (persist.gammaos.azahar_nano.sched_fast = 1 turns it on;
++// default off: measured neutral on Kirby, frame CPU 14.37 against 14.38 ms): a reschedule that keeps the running thread does not save and reload its context
++// or touch the ready queue, and a switch only scans the timers' event queues for the incoming
++// thread's wakeup event while one may be scheduled (Thread::wakeup_pending). Kirby: Planet
++// Robobot switches 18,000 times a second.
++static bool SchedFast() {
++    static const bool on =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.sched_fast", false);
++    return on;
++}
++
+ void Thread::Stop() {
+     // Cancel any outstanding wakeup events for this thread
+-    thread_manager.kernel.timing.UnscheduleEvent(thread_manager.ThreadWakeupEventType, thread_id);
++    if (thread_manager.kernel.timing.UnscheduleEvent(thread_manager.ThreadWakeupEventType,
++                                                     thread_id)) {
++        wakeup_pending = false;
++    }
+     thread_manager.wakeup_callback_table.erase(thread_id);
+ 
+     // Clean up thread from ready queue
+@@ -179,16 +193,21 @@ void ThreadManager::SwitchContext(Thread* new_thread) {
+                    "Thread must be ready to become running.");
+ 
+         // Cancel any outstanding wakeup events for this thread
+-        timing.UnscheduleEvent(ThreadWakeupEventType, new_thread->thread_id);
++        if (!SchedFast() || new_thread->wakeup_pending) {
++            if (timing.UnscheduleEvent(ThreadWakeupEventType, new_thread->thread_id)) {
++                new_thread->wakeup_pending = false;
++            }
++        }
+ 
+         current_thread = SharedFrom(new_thread);
+ 
+         ready_queue.remove(new_thread->current_priority, new_thread);
+         new_thread->status = ThreadStatus::Running;
+ 
+-        ASSERT(current_thread->owner_process.lock());
+-        if (previous_process != current_thread->owner_process.lock()) {
+-            kernel.SetCurrentProcessForCPU(current_thread->owner_process.lock(), cpu->GetID());
++        std::shared_ptr<Process> new_process = current_thread->owner_process.lock();
++        ASSERT(new_process);
++        if (previous_process != new_process) {
++            kernel.SetCurrentProcessForCPU(std::move(new_process), cpu->GetID());
+         }
+ 
+         cpu->LoadContext(new_thread->context);
+@@ -291,6 +310,7 @@ void ThreadManager::ThreadWakeupCallback(u64 thread_id, s64 cycles_late) {
+         LOG_CRITICAL(Kernel, "Callback fired for invalid thread {:08X}", thread_id);
+         return;
+     }
++    thread->wakeup_pending = false;
+ 
+     if (thread->status == ThreadStatus::WaitSynchAny ||
+         thread->status == ThreadStatus::WaitSynchAll || thread->status == ThreadStatus::WaitArb ||
+@@ -334,6 +354,7 @@ void Thread::WakeAfterDelay(s64 nanoseconds, bool thread_safe_mode) {
+         return;
+     std::size_t core = thread_safe_mode ? core_id : std::numeric_limits<std::size_t>::max();
+ 
++    wakeup_pending = true;
+     thread_manager.kernel.timing.ScheduleEvent(nsToCycles(nanoseconds),
+                                                thread_manager.ThreadWakeupEventType, thread_id,
+                                                core, thread_safe_mode);
+@@ -466,6 +487,7 @@ ResultVal<std::shared_ptr<Thread>> KernelSystem::CreateThread(
+     auto thread = std::make_shared<Thread>(*this, processor_id);
+ 
+     thread_managers[processor_id]->thread_list.push_back(thread);
++    thread_list_epoch++;
+     thread_managers[processor_id]->ready_queue.prepare(priority);
+ 
+     thread->thread_id = NewThreadId();
+@@ -570,6 +592,15 @@ void ThreadManager::Reschedule() {
+     Thread* cur = GetCurrentThread();
+     Thread* next = PopNextReadyThread();
+ 
++    // GammaOS: the running thread goes on: SwitchContext would save and reload its context,
++    // push it on the ready queue and take it off again, and re-apply its process and TLS, for
++    // nothing (the run loop reschedules every core on every pass). The only thing it did was
++    // the wakeup scan, kept when one may be pending.
++    if (SchedFast() && next == cur && cur && cur->status == ThreadStatus::Running &&
++        !cur->wakeup_pending) {
++        return;
++    }
++
+     if (cur && next) {
+         LOG_TRACE(Kernel, "context switch {} -> {}", cur->GetObjectId(), next->GetObjectId());
+     } else if (cur) {
+diff --git a/src/core/hle/kernel/thread.h b/src/core/hle/kernel/thread.h
+index ba79f22..2324271 100644
+--- a/src/core/hle/kernel/thread.h
++++ b/src/core/hle/kernel/thread.h
+@@ -379,6 +379,10 @@ public:
+     u32 thread_id;
+ 
+     ThreadStatus status;
++    /// GammaOS: a wakeup event of this thread may still be scheduled (set when one is scheduled,
++    /// cleared when it fires or is removed). A context switch to the thread only scans the event
++    /// queues for one while this is set. Not serialized: set after a load (scan once).
++    bool wakeup_pending = true;
+     VAddr entry_point;
+     VAddr stack_top;
+ 
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 12eeaeb..0969bea 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -653,6 +653,10 @@ void MemorySystem::SetCurrentPageTable(std::shared_ptr<PageTable> page_table) {
+     impl->current_page_table = page_table;
+ }
+ 
++const PageTable* MemorySystem::GetCurrentPageTableRaw() const {
++    return impl->current_page_table.get();
++}
++
+ std::shared_ptr<PageTable> MemorySystem::GetCurrentPageTable() const {
+     return impl->current_page_table;
+ }
+diff --git a/src/core/memory.h b/src/core/memory.h
+index 43781d0..91bbb19 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -327,6 +327,9 @@ public:
+     void SetCurrentPageTable(std::shared_ptr<PageTable> page_table);
+     std::shared_ptr<PageTable> GetCurrentPageTable() const;
+ 
++    /// GammaOS: the current page table without copying the shared pointer (for comparisons).
++    const PageTable* GetCurrentPageTableRaw() const;
++
+     /**
+      * Gets a pointer to the given address.
+      *
+diff --git a/src/core/perf_stats.h b/src/core/perf_stats.h
+index c195506..565b8bd 100644
+--- a/src/core/perf_stats.h
++++ b/src/core/perf_stats.h
+@@ -198,6 +198,7 @@ private:
+     Results last_stats;
+ };
+ 
++
+ class FrameLimiter {
+ public:
+     using Clock = std::chrono::high_resolution_clock;

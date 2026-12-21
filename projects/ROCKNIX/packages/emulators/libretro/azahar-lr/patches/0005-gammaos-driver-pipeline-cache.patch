@@ -1,0 +1,203 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: driver pipeline cache saved in the background
+
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 847b544..c8de11e 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -159,6 +159,17 @@ void PipelineCache::BuildLayout() {
+ PipelineCache::~PipelineCache() {
+     pipeline_workers.WaitForRequests();
+     shader_workers.WaitForRequests();
++    // A save state load tears the renderer down: writing an unchanged multi-MB
++    // cache here cost ~0.9 s of every load. The periodic save (TickFrame) keeps
++    // the file current; only write if the cache grew since the last save.
++    if (driver_pipeline_cache && Settings::values.use_disk_shader_cache) {
++        std::size_t size = 0;
++        if (instance.GetDevice().getPipelineCacheData(*driver_pipeline_cache, &size, nullptr) ==
++                vk::Result::eSuccess &&
++            size <= saved_driver_cache_size) {
++            return;
++        }
++    }
+     SaveDriverPipelineDiskCache();
+ }
+ 
+@@ -278,12 +289,8 @@ void PipelineCache::LoadDriverPipelineDiskCache(
+     }
+ 
+     // Try to load existing pipeline cache for this game/device combination
+-    const auto cache_dir = GetPipelineCacheDir();
+-    const u32 vendor_id = instance.GetVendorID();
+-    const u32 device_id = instance.GetDeviceID();
+     const u64 program_id = GetProgramID();
+-    const auto cache_file_path =
+-        fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
++    const auto cache_file_path = GetDriverPipelineCachePath();
+ 
+     std::vector<u8> cache_data;
+     FileUtil::IOFile cache_file{cache_file_path, "rb"};
+@@ -325,27 +332,84 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
+         return;
+     }
+ 
+-    const auto cache_dir = GetPipelineCacheDir();
+-    const u32 vendor_id = instance.GetVendorID();
+-    const u32 device_id = instance.GetDeviceID();
+-    const u64 program_id = GetProgramID();
+-    // Include both device info and program id in cache path to handle both GPU changes and
+-    // different games
+-    const auto cache_file_path =
+-        fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
++    std::scoped_lock lock{driver_cache_save_mutex};
++    // Include driver identity and program id in the cache path to handle GPU and
++    // driver changes and different games.
++    const auto cache_file_path = GetDriverPipelineCachePath();
++    const vk::Device device = instance.GetDevice();
++    const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
++    if (cache_data.empty()) {
++        return;
++    }
+ 
+-    FileUtil::IOFile cache_file{cache_file_path, "wb"};
+-    if (!cache_file.IsOpen()) {
+-        LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
++    // Write a temporary file and rename it over the old one, so a kill in the
++    // middle of a write never leaves a truncated cache behind.
++    const auto tmp_path = cache_file_path + ".tmp";
++    {
++        FileUtil::IOFile cache_file{tmp_path, "wb"};
++        if (!cache_file.IsOpen()) {
++            LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
++            return;
++        }
++        if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
++            LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
++            cache_file.Close();
++            FileUtil::Delete(tmp_path);
++            return;
++        }
++        cache_file.Flush();
++    }
++    if (!FileUtil::Rename(tmp_path, cache_file_path)) {
++        LOG_ERROR(Render_Vulkan, "Unable to replace the pipeline cache file");
++        FileUtil::Delete(tmp_path);
+         return;
+     }
++    saved_driver_cache_size = cache_data.size();
++    LOG_INFO(Render_Vulkan, "Saved pipeline cache for title_id={:016X} ({} KB)", GetProgramID(),
++             cache_data.size() / 1024);
++}
+ 
++void PipelineCache::TickFrame() {
++    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
++        return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last_cache_check < std::chrono::seconds(20)) {
++        return;
++    }
++    last_cache_check = now;
++    if (driver_cache_save_pending.load()) {
++        return;
++    }
++    // Size query only (no copy); the data is fetched by the worker.
++    std::size_t size = 0;
+     const vk::Device device = instance.GetDevice();
+-    const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
+-    if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
+-        LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
++    if (device.getPipelineCacheData(*driver_pipeline_cache, &size, nullptr) !=
++            vk::Result::eSuccess ||
++        size <= saved_driver_cache_size) {
+         return;
+     }
++    driver_cache_save_pending = true;
++    pipeline_workers.QueueWork([this] {
++        SaveDriverPipelineDiskCache();
++        driver_cache_save_pending = false;
++    });
++}
++
++std::string PipelineCache::GetDriverPipelineCachePath() const {
++    const auto& uuid = instance.GetPipelineCacheUUID();
++    // FNV-1a over the cache UUID and the driver version.
++    u64 hash = 0xcbf29ce484222325ULL;
++    for (const u8 b : uuid) {
++        hash = (hash ^ b) * 0x100000001b3ULL;
++    }
++    const u32 version = instance.GetDriverVersion();
++    for (int i = 0; i < 4; i++) {
++        hash = (hash ^ ((version >> (i * 8)) & 0xff)) * 0x100000001b3ULL;
++    }
++    return fmt::format("{}{:016X}-{:X}{:X}-{:08X}.bin", GetPipelineCacheDir(), GetProgramID(),
++                       instance.GetVendorID(), instance.GetDeviceID(),
++                       static_cast<u32>(hash ^ (hash >> 32)));
+ }
+ 
+ void PipelineCache::LoadDiskCache(const std::atomic_bool& stop_loading,
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 0efcdc5..f5a3388 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -4,8 +4,13 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <bitset>
+ #include <unordered_set>
++#include <chrono>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
+ 
+ #include "video_core/rasterizer_interface.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+@@ -109,6 +114,10 @@ public:
+         profile.enable_accurate_mul = _accurate_mul;
+     }
+ 
++    /// Called once per presented frame: writes the driver pipeline cache in the
++    /// background when it has grown, so a killed or crashed session keeps it.
++    void TickFrame();
++
+ private:
+     friend ShaderDiskCache;
+ 
+@@ -151,6 +160,12 @@ private:
+     /// Returns the pipeline cache storage dir
+     std::string GetPipelineCacheDir() const;
+ 
++    /// Driver pipeline cache file of the current title. The name carries the
++    /// driver's pipelineCacheUUID and version: two drivers for the same GPU (the
++    /// system driver and a custom Turnip build) report the same vendor and device
++    /// IDs and would otherwise share one file and delete each other's cache.
++    std::string GetDriverPipelineCachePath() const;
++
+     /// Returns the transferable shader dir
+     std::string GetTransferableDir() const;
+ 
+@@ -162,6 +177,10 @@ private:
+ 
+     Pica::Shader::Profile profile{};
+     vk::UniquePipelineCache driver_pipeline_cache;
++    std::size_t saved_driver_cache_size{};
++    std::chrono::steady_clock::time_point last_cache_check{};
++    std::atomic_bool driver_cache_save_pending{false};
++    std::mutex driver_cache_save_mutex;
+     vk::UniquePipelineLayout pipeline_layout;
+     std::size_t num_worker_threads;
+     Common::ThreadWorker pipeline_workers;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 26bffce..b60e375 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -156,6 +156,7 @@ RasterizerVulkan::~RasterizerVulkan() = default;
+ void RasterizerVulkan::TickFrame() {
+     scheduler.WaitWorker();
+     res_cache.TickFrame();
++    pipeline_cache.TickFrame();
+ }
+ 
+ void RasterizerVulkan::LoadDefaultDiskResources(

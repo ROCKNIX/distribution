@@ -1,0 +1,259 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: vertex shaders specialized on their bool uniforms
+
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6169b3f..1842be8 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1604,6 +1604,7 @@ bool RasterizerVulkan::DiskResourcesLoadCrashed(u64 title_id) {
+ }
+ 
+ void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
++    Pica::Shader::Generator::SetVsBoolSpecializationTitle(title_id);
+     VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     std::atomic_bool stop_loading = false;
+ 
+diff --git a/src/video_core/shader/generator/glsl_shader_decompiler.cpp b/src/video_core/shader/generator/glsl_shader_decompiler.cpp
+index 784b73d..758ea62 100644
+--- a/src/video_core/shader/generator/glsl_shader_decompiler.cpp
++++ b/src/video_core/shader/generator/glsl_shader_decompiler.cpp
+@@ -267,10 +267,11 @@ public:
+     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
+                   const SwizzleData& swizzle_data, u32 main_offset,
+                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
+-                  bool sanitize_mul)
++                  bool sanitize_mul, u32 bool_mask, u32 bool_values)
+         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
+           main_offset(main_offset), inputreg_getter(inputreg_getter),
+-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul) {
++          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul), bool_mask(bool_mask),
++          bool_values(bool_values) {
+ 
+         Generate();
+     }
+@@ -359,6 +360,11 @@ private:
+ 
+     /// Generates code representing a bool uniform
+     std::string GetUniformBool(u32 index, bool invert_test = false) const {
++        if ((bool_mask >> index) & 1u) {
++            // GammaOS: specialized on the value, the compiler drops the dead side.
++            const bool set = ((bool_values >> index) & 1u) != 0;
++            return set != invert_test ? "true" : "false";
++        }
+         return fmt::format("(uniforms.b & {}u) {} 0u", 1 << index, invert_test ? "==" : "!=");
+     }
+ 
+@@ -924,18 +930,22 @@ private:
+     const RegGetter& inputreg_getter;
+     const RegGetter& outputreg_getter;
+     const bool sanitize_mul;
++    const u32 bool_mask;
++    const u32 bool_values;
+ 
+     ShaderWriter shader;
+ };
+ 
+ std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
+                              u32 main_offset, const RegGetter& inputreg_getter,
+-                             const RegGetter& outputreg_getter, bool sanitize_mul) {
++                             const RegGetter& outputreg_getter, bool sanitize_mul,
++                             u32 bool_mask, u32 bool_values) {
+ 
+     try {
+         auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
+         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
+-                                inputreg_getter, outputreg_getter, sanitize_mul);
++                                inputreg_getter, outputreg_getter, sanitize_mul, bool_mask,
++                                bool_values);
+         return generator.MoveShaderCode();
+     } catch (const DecompileFail& exception) {
+         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());
+diff --git a/src/video_core/shader/generator/glsl_shader_decompiler.h b/src/video_core/shader/generator/glsl_shader_decompiler.h
+index 6a743f5..191edd0 100644
+--- a/src/video_core/shader/generator/glsl_shader_decompiler.h
++++ b/src/video_core/shader/generator/glsl_shader_decompiler.h
+@@ -15,6 +15,6 @@ using RegGetter = std::function<std::string(u32)>;
+ std::string DecompileProgram(const Pica::ProgramCode& program_code,
+                              const Pica::SwizzleData& swizzle_data, u32 main_offset,
+                              const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
+-                             bool sanitize_mul);
++                             bool sanitize_mul, u32 bool_mask = 0, u32 bool_values = 0);
+ 
+ } // namespace Pica::Shader::Generator::GLSL
+diff --git a/src/video_core/shader/generator/glsl_shader_gen.cpp b/src/video_core/shader/generator/glsl_shader_gen.cpp
+index e29a42e..07b9730 100644
+--- a/src/video_core/shader/generator/glsl_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_shader_gen.cpp
+@@ -220,7 +220,8 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
+ 
+     auto program_source =
+         DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
+-                         get_input_reg, get_output_reg, extra.sanitize_mul);
++                         get_input_reg, get_output_reg, extra.sanitize_mul,
++                         config.state.bool_mask, config.state.bool_values);
+ 
+     if (program_source.empty()) {
+         return "";
+diff --git a/src/video_core/shader/generator/shader_gen.cpp b/src/video_core/shader/generator/shader_gen.cpp
+index 35a52f8..32c3303 100644
+--- a/src/video_core/shader/generator/shader_gen.cpp
++++ b/src/video_core/shader/generator/shader_gen.cpp
+@@ -9,6 +9,12 @@
+ #include "video_core/pica/shader_setup.h"
+ #include "video_core/shader/generator/shader_gen.h"
+ 
++#include <sys/system_properties.h>
++#include <unordered_map>
++#include <atomic>
++#include <array>
++#include <nihstro/shader_bytecode.h>
++
+ namespace Pica::Shader::Generator {
+ 
+ void PicaGSConfigState::Init(const Pica::RegsInternal& regs) {
+@@ -44,12 +50,63 @@ std::array<PicaGSConfigState::SemanticMap, 24> PicaGSConfigState::GetSemanticMap
+     return semantic_maps;
+ }
+ 
++namespace {
++
++// GammaOS: the largest draw whose vertex shader gets its bool uniforms baked in (0 = none),
++// set per title by SetVsBoolSpecializationTitle.
++std::atomic<u32> g_vs_spec_max_vertices{0};
++
++u32 VsBoolSpecMaxVertices() {
++    return g_vs_spec_max_vertices.load(std::memory_order_relaxed);
++}
++
++/// The bool uniforms a program's flow control tests (IFU, CALLU, JMPU), cached per program.
++u16 ReferencedBoolUniforms(const Pica::ShaderSetup& setup, u64 program_hash) {
++    static std::unordered_map<u64, u16> cache;
++    if (const auto it = cache.find(program_hash); it != cache.end()) {
++        return it->second;
++    }
++    using nihstro::Instruction;
++    using nihstro::OpCode;
++    u16 mask = 0;
++    for (const u32 word : setup.GetProgramCode()) {
++        const Instruction instr{.hex = word};
++        switch (instr.opcode.Value().EffectiveOpCode()) {
++        case OpCode::Id::IFU:
++        case OpCode::Id::CALLU:
++        case OpCode::Id::JMPU:
++            mask |= static_cast<u16>(1u << instr.flow_control.bool_uniform_id);
++            break;
++        default:
++            break;
++        }
++    }
++    cache.emplace(program_hash, mask);
++    return mask;
++}
++
++} // namespace
++
+ void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
+     setup.DoProgramCodeFixup();
+     program_hash = setup.GetProgramCodeHash();
+     swizzle_hash = setup.GetSwizzleDataHash();
+     main_offset = regs.vs.main_offset;
+ 
++    bool_mask = 0;
++    bool_values = 0;
++    // Small draws only: there the GPU pays the program's run time for a handful of vertices
++    // and the specialized program is shorter. On large meshes the specialized program ran
++    // slower (Metroid at 2x: +4.7 ms a frame), so they keep the generic one.
++    if (regs.pipeline.num_vertices <= VsBoolSpecMaxVertices()) {
++        bool_mask = ReferencedBoolUniforms(setup, program_hash);
++        for (u32 j = 0; j < setup.uniforms.b.size(); j++) {
++            if ((bool_mask >> j) & 1u && setup.uniforms.b[j]) {
++                bool_values |= static_cast<u16>(1u << j);
++            }
++        }
++    }
++
+     lighting_disable = regs.lighting.disable;
+ 
+     num_outputs = 0;
+@@ -62,6 +119,47 @@ void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup&
+     gs_state.Init(regs);
+ }
+ 
++void SetVsBoolSpecializationTitle(u64 title_id) {
++    // Whether the specialized programs are faster depends on the game: shorter for Kirby's
++    // hundreds of draws (all sizes: 3 points of speed at 2x over small draws only) and Senran
++    // Kagura's skinned characters (2.4 ms of GPU time a frame at 1x), slower on Metroid's large
++    // meshes (0.9-4.7 ms at 2x).
++    struct Entry {
++        u64 title_id;
++        u32 max_vertices;
++    };
++    static constexpr std::array<Entry, 3> table{{
++        {0x00040000000F4500, 0xFFFFFFFF}, // Senran Kagura Burst (Europe)
++        // Luigi's Mansion: Dark Moon: the 42k vertex environment VS (44 bool branches) drops
++        // from about 6.7 to 4 ms per draw at 2x, two such draws a frame.
++        {0x0004000000055F00, 0xFFFFFFFF},
++        {0x0004000000183600, 0xFFFFFFFF}, // Kirby: Planet Robobot (USA)
++    }};
++    u32 max_vertices = 0;
++    for (const Entry& e : table) {
++        if (e.title_id == title_id && e.title_id != 0) {
++            max_vertices = e.max_vertices;
++        }
++    }
++    // persist.gammaos.azahar_nano.vs_bool_spec = 1 / 0 forces it on / off for every title;
++    // vs_bool_spec_max_verts sets the largest draw specialized when on.
++    char v[PROP_VALUE_MAX] = {};
++    __system_property_get("persist.gammaos.azahar_nano.vs_bool_spec", v);
++    if (v[0] == '0') {
++        max_vertices = 0;
++    } else if (v[0] == '1' && max_vertices == 0) {
++        max_vertices = 64;
++    }
++    char m[PROP_VALUE_MAX] = {};
++    __system_property_get("persist.gammaos.azahar_nano.vs_bool_spec_max_verts", m);
++    if (m[0] && max_vertices != 0) {
++        max_vertices = static_cast<u32>(atoi(m));
++    }
++    g_vs_spec_max_vertices.store(max_vertices, std::memory_order_relaxed);
++    LOG_INFO(Render, "vertex shader bool specialization for {:016X}: up to {} vertices",
++             title_id, max_vertices);
++}
++
+ PicaVSConfig::PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
+     state.Init(regs, setup);
+ }
+diff --git a/src/video_core/shader/generator/shader_gen.h b/src/video_core/shader/generator/shader_gen.h
+index afe6d09..ae7168a 100644
+--- a/src/video_core/shader/generator/shader_gen.h
++++ b/src/video_core/shader/generator/shader_gen.h
+@@ -96,6 +96,9 @@ struct PicaGSConfigState {
+  * This struct contains common information to identify a GLSL vertex shader generated from
+  * PICA vertex shader.
+  */
++/// GammaOS: picks the vertex shader bool specialization for the game being loaded.
++void SetVsBoolSpecializationTitle(u64 title_id);
++
+ struct PicaVSConfigState {
+     void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+ 
+@@ -104,6 +107,11 @@ struct PicaVSConfigState {
+     u64 swizzle_hash;
+     u32 main_offset;
+ 
++    // GammaOS: the bool uniforms the program tests (mask) and their values, baked into the
++    // generated code so dead branches compile away. Zero when specialization is off.
++    u16 bool_mask;
++    u16 bool_values;
++
+     u32 num_outputs;
+ 
+     // output_map[output register index] -> output attribute index
+@@ -132,6 +140,7 @@ struct PicaVSConfigState {
+                                    // fields
+                                    FIELD_HASH(lighting_disable), FIELD_HASH(program_hash),
+                                    FIELD_HASH(swizzle_hash), FIELD_HASH(main_offset),
++                                   FIELD_HASH(bool_mask), FIELD_HASH(bool_values),
+                                    FIELD_HASH(num_outputs), FIELD_HASH(output_map),
+                                    FIELD_HASH(used_input_vertex_attributes),
+                                    FIELD_HASH(input_vertex_attributes), FIELD_HASH(gs_state),

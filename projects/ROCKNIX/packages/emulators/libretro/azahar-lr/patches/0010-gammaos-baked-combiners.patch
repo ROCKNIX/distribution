@@ -1,0 +1,468 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: precompiled baked combiner shaders
+
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index ace7163..561f9d8 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -109,6 +109,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+           GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {
+     scheduler.RegisterOnDispatch([this] { update_queue.Flush(); });
+     trivial_vertex_shader.program = "trivial"; // GammaOS: build stats tag
++    LoadFixedStates();
+     {
+         // GammaOS: hardware path pipelines build newest first, so the ones the current
+         // scene asks for finish before older requests (persist.gammaos.azahar_nano.build_order
+@@ -180,6 +181,7 @@ void PipelineCache::BuildLayout() {
+ PipelineCache::~PipelineCache() {
+     pipeline_workers.WaitForRequests();
+     fast_pipeline_workers.WaitForRequests();
++    SaveFixedStates();
+     shader_workers.WaitForRequests();
+     // A save state load tears the renderer down: writing an unchanged multi-MB
+     // cache here cost ~0.9 s of every load. The periodic save (TickFrame) keeps
+@@ -392,6 +394,14 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
+ }
+ 
+ void PipelineCache::TickFrame() {
++    // GammaOS: keep the device-wide fixed-function state list current.
++    {
++        static auto last = std::chrono::steady_clock::now();
++        if (std::chrono::steady_clock::now() - last > std::chrono::seconds(30)) {
++            last = std::chrono::steady_clock::now();
++            SaveFixedStates();
++        }
++    }
+     if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+         return;
+     }
+@@ -750,6 +760,106 @@ Shader* PipelineCache::GetUberShader(u32 variant_key) {
+     return slot.get();
+ }
+ 
++Shader* PipelineCache::GetBakedShader(u32 variant_key, const std::array<u32, 12>& tev_in,
++                                      u64* id_out) {
++    const std::array<u32, 12> tev = MaskBakedWords(tev_in);
++    const u64 id = BakedIdBase ^ (Common::ComputeHash64(tev.data(), sizeof(tev)) & 0xFFFFFFFFFFull) ^
++                   (static_cast<u64>(variant_key) << 40);
++    if (id_out) {
++        *id_out = id;
++    }
++    {
++        std::scoped_lock lock{uber_mutex};
++        const auto it = baked_shaders.find(id);
++        if (it != baked_shaders.end() && it->second) {
++            return it->second.get();
++        }
++    }
++    const auto variant = Pica::Shader::Generator::Uber::Variant::FromKey(variant_key);
++    const auto start = std::chrono::steady_clock::now();
++    const std::string code =
++        Pica::Shader::Generator::Uber::GenerateFragmentShader(variant, profile, &tev);
++    auto shader = std::make_unique<Shader>(instance, vk::ShaderStageFlagBits::eFragment, code);
++    shader->program = "uber";
++    LOG_DEBUG(Render_Vulkan, "Baked fragment shader {:016X} compiled in {} ms", id,
++              std::chrono::duration_cast<std::chrono::milliseconds>(
++                  std::chrono::steady_clock::now() - start)
++                  .count());
++    std::scoped_lock lock{uber_mutex};
++    auto& slot = baked_shaders[id];
++    if (!slot) {
++        slot = std::move(shader);
++    }
++    return slot.get();
++}
++
++void PipelineCache::RecordFixedState(const StaticPipelineInfo& state) {
++    FixedState f{};
++    f.blending = state.blending;
++    f.attachments = state.attachments;
++    f.rasterization = state.rasterization;
++    f.depth_stencil = state.depth_stencil;
++    std::scoped_lock lock{uber_mutex};
++    for (const auto& known : fixed_states) {
++        if (std::memcmp(&known, &f, sizeof(f)) == 0) {
++            return;
++        }
++    }
++    fixed_states.push_back(f);
++    fixed_states_dirty = true;
++}
++
++static std::string BakedDir() {
++    return "/data/system/azahar-nano/baked";
++}
++
++void PipelineCache::LoadFixedStates() {
++    std::ifstream in(BakedDir() + "/states.bin", std::ios::binary);
++    FixedState f{};
++    std::scoped_lock lock{uber_mutex};
++    while (in.read(reinterpret_cast<char*>(&f), sizeof(f))) {
++        fixed_states.push_back(f);
++    }
++}
++
++void PipelineCache::SaveFixedStates() {
++    std::vector<FixedState> copy;
++    {
++        std::scoped_lock lock{uber_mutex};
++        if (!fixed_states_dirty) {
++            return;
++        }
++        fixed_states_dirty = false;
++        copy = fixed_states;
++    }
++    mkdir(BakedDir().c_str(), 0755); // plain libc: the FileUtil layer redirects native paths
++    std::ofstream out(BakedDir() + "/states.bin", std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char*>(copy.data()), copy.size() * sizeof(FixedState));
++}
++
++std::array<u32, 12> PipelineCache::MaskBakedWords(const std::array<u32, 12>& tev) {
++    std::array<u32, 12> out = tev;
++    for (int st = 0; st < 6; ++st) {
++        out[2 * st + 1] &= ~((1u << 25) | (1u << 26)); // combiner buffer update flags
++    }
++    return out;
++}
++
++bool PipelineCache::HasBakedShader(u32 variant_key, const std::array<u32, 12>& tev_in) {
++    const std::array<u32, 12> tev = MaskBakedWords(tev_in);
++    const u64 id = BakedIdBase ^ (Common::ComputeHash64(tev.data(), sizeof(tev)) & 0xFFFFFFFFFFull) ^
++                   (static_cast<u64>(variant_key) << 40);
++    std::scoped_lock lock{uber_mutex};
++    const auto it = baked_shaders.find(id);
++    return it != baked_shaders.end() && it->second && it->second->Handle();
++}
++
++void PipelineCache::UseBakedFragmentShader(u32 variant_key, const std::array<u32, 12>& tev) {
++    u64 id = 0;
++    current_shaders[ProgramType::FS] = GetBakedShader(variant_key, tev, &id);
++    shader_hashes[ProgramType::FS] = id;
++}
++
+ void PipelineCache::PushUberTev(const std::array<u32, 16>& words) {
+     scheduler.Record([layout = *pipeline_layout, words](vk::CommandBuffer cmdbuf) {
+         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(words),
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 604eaa6..251aa88 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -107,6 +107,27 @@ public:
+     bool UberAvailable() const {
+         return !uber_failed.load();
+     }
++    /// GammaOS: fragment ubershader with the combiner stages compiled in (baked).
++    static constexpr u64 BakedIdBase = 0x42414B4500000000ULL; // "BAKE"
++    Shader* GetBakedShader(u32 variant_key, const std::array<u32, 12>& tev, u64* id_out);
++    void UseBakedFragmentShader(u32 variant_key, const std::array<u32, 12>& tev);
++    /// True when a baked shader for this combiner setup is already compiled (no compile).
++    bool HasBakedShader(u32 variant_key, const std::array<u32, 12>& tev);
++    static std::array<u32, 12> MaskBakedWords(const std::array<u32, 12>& tev);
++    /// GammaOS: fixed-function states seen on this device (all titles), for precompiling.
++    struct FixedState {
++        BlendingState blending;
++        AttachmentInfo attachments;
++        RasterizationState rasterization;
++        DepthStencilState depth_stencil;
++    };
++    void RecordFixedState(const StaticPipelineInfo& state);
++    void LoadFixedStates();
++    void SaveFixedStates();
++    void SetSoftwareLayout(const VertexLayout& layout) {
++        sw_layout = layout;
++        has_sw_layout = true;
++    }
+     /// Records the ubershader's packed combiner stages (push constants).
+     void PushUberTev(const std::array<u32, 16>& words);
+     /// Binds a fragment ubershader variant instead of the generated fragment shader.
+@@ -218,6 +239,11 @@ private:
+     std::mutex uber_mutex;
+     std::unordered_map<u32, std::unique_ptr<Shader>> uber_shaders;
+     std::atomic_bool uber_failed{false};
++    std::unordered_map<u64, std::unique_ptr<Shader>> baked_shaders;
++    std::vector<FixedState> fixed_states;
++    bool fixed_states_dirty = false;
++    VertexLayout sw_layout{};
++    bool has_sw_layout = false;
+ 
+     u64 current_program_id{0};
+     std::vector<std::shared_ptr<ShaderDiskCache>> disk_caches;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 76ff40b..4e553a3 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -123,6 +123,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+                         TextureBufferSize(instance)},
+       async_shaders{Settings::values.async_shader_compilation.GetValue()} {
+     ApplyHybridProp();
++    (void)HybridDebugBits(); // latch the debug switches at startup
+     vertex_depth_enabled = instance.UseVertexDepth();
+ 
+     vertex_buffers.fill(stream_buffer.Handle());
+@@ -136,6 +137,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+ 
+     // Define vertex layout for software shaders
+     MakeSoftwareVertexLayout();
++    pipeline_cache.SetSoftwareLayout(software_layout);
+     pipeline_info.state.vertex_layout = software_layout;
+ 
+     const vk::Device device = instance.GetDevice();
+@@ -575,6 +577,32 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+                 }();
+                 const u32 verts = regs.pipeline.num_vertices;
+                 bool sw_ready = pipeline_cache.BindPipeline(sw_info, false);
++                hybrid_baked = false;
++                if (!sw_ready) {
++                    // A precompiled baked shader (combiner compiled in, the rest dynamic)
++                    // can draw this now; its pipeline for a new state builds quickly.
++                    u32 variant_key = 0;
++                    std::array<u32, 16> pack{};
++                    PrepareUberDraw(variant_key, pack, false);
++                    std::array<u32, 12> baked{};
++                    std::copy_n(pack.begin(), 12, baked.begin());
++                    if (pipeline_cache.HasBakedShader(variant_key, baked)) {
++                        hybrid_baked = true;
++                        sw_ready = true;
++                    } else if (HybridDebugBits() & 65536) {
++                        // Debug: record misses (variant + masked words) once each.
++                        static std::set<std::array<u32, 13>> seen_miss;
++                        std::array<u32, 13> rec{};
++                        rec[0] = variant_key;
++                        const auto masked = PipelineCache::MaskBakedWords(baked);
++                        std::copy_n(masked.begin(), 12, rec.begin() + 1);
++                        if (seen_miss.insert(rec).second) {
++                            std::ofstream f("/data/system/azahar-nano/baked/misses.bin",
++                                            std::ios::binary | std::ios::app);
++                            f.write(reinterpret_cast<const char*>(rec.data()), sizeof(rec));
++                        }
++                    }
++                }
+                 bool skip = !sw_ready || (HybridDebugBits() & 16384);
+                 if (!skip && fallback_vertices_this_frame + verts > budget) {
+                     // Over budget: hold this pipeline back. The budget is strict by default:
+@@ -872,7 +900,22 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+             // Skip mode: draw once the fast software path pipeline is built (it builds in
+             // the background, about 55 ms); until then this draw is left out.
+             if (!pipeline_cache.BindPipeline(pipeline_info, false)) {
++                if (hybrid_baked) {
++                    u32 variant_key = 0;
++                    std::array<u32, 16> pack{};
++                    PrepareUberDraw(variant_key, pack, true);
++                    std::array<u32, 12> baked{};
++                    std::copy_n(pack.begin(), 12, baked.begin());
++                    pipeline_cache.UseBakedFragmentShader(variant_key, baked);
++                    pipeline_cache.PushUberTev(pack);
++                    no_blend_emulation();
++                    pipeline_cache.BindPipeline(pipeline_info, true);
++                } else {
+                     ++skipped_draws_since_present;
++                    hybrid_fallback = false;
++                    vertex_batch.clear();
++                    return true;
++                }
+             }
+         } else if (!pipeline_cache.UberAvailable()) {
+             pipeline_cache.BindPipeline(pipeline_info, true);
+@@ -886,7 +929,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+             PrepareUberDraw(variant_key, tev_pack, true);
+             using namespace Pica::Shader::Generator;
+             Uber::Variant variant = Uber::Variant::FromKey(variant_key);
++            if (HybridDebugBits() & 32768) {
++                // Experimental: combiner stages compiled into the shader.
++                std::array<u32, 12> baked{};
++                std::copy_n(tev_pack.begin(), 12, baked.begin());
++                pipeline_cache.UseBakedFragmentShader(variant.Key(), baked);
++            } else {
+                 pipeline_cache.UseUberFragmentShader(variant.Key());
++            }
+             pipeline_cache.PushUberTev(tev_pack);
+             no_blend_emulation();
+             const bool ready = pipeline_cache.BindPipeline(pipeline_info, false);
+@@ -896,6 +946,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+             }
+         }
+         hybrid_fallback = false;
++        hybrid_baked = false;
+ 
+         const u32 vertex_count = static_cast<u32>(vertex_batch.size());
+         const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 2655137..0c3a3b7 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -132,6 +132,7 @@ private:
+     DescriptorUpdateQueue& update_queue;
+     PipelineCache pipeline_cache;
+     bool hybrid_fallback = false;
++    bool hybrid_baked = false; ///< GammaOS: this fallback draw uses a precompiled baked shader
+     void PrepareUberDraw(u32& variant_key, std::array<u32, 16>& tev_pack, bool upload);
+     u32 fallback_vertices_this_frame = 0; ///< GammaOS: CPU vertex budget of fallback draws
+     u32 skipped_draws_since_present = 0;  ///< GammaOS: draws left out while their pipeline compiles
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index b02772a..4bf1f93 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -82,6 +82,8 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
+     if (!stop_loading && !InitGSCache(stop_loading, new_callback)) {
+         RecreateCache(gs_cache, CacheFileType::GS_CACHE);
+     }
++    PrecompileBaked(stop_loading, callback);
++
+     const std::size_t done_before = parent.pipeline_workers.WorkDone();
+     const std::size_t scheduled_before = parent.pipeline_workers.WorkScheduled();
+     if (!stop_loading && !InitPLCache(stop_loading, new_callback)) {
+@@ -113,6 +115,117 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
+     }
+ }
+ 
++// GammaOS: precompiles the baked combiner shaders listed for this title (written by the ROM
++// scan) and their software path pipelines for every fixed-function state seen on this
++// device, behind the loading screen. Entries: 13 u32 (variant key, 12 packed stage words).
++void ShaderDiskCache::PrecompileBaked(const std::atomic_bool& stop_loading,
++                                      const VideoCore::DiskResourceLoadCallback& callback) {
++    if (!parent.has_sw_layout) {
++        return;
++    }
++    const std::string path =
++        fmt::format("/data/system/azahar-nano/baked/{:016X}.bin", title_id);
++    std::ifstream in(path, std::ios::binary);
++    if (!in) {
++        return;
++    }
++    std::vector<std::array<u32, 13>> entries;
++    std::array<u32, 13> e{};
++    while (in.read(reinterpret_cast<char*>(e.data()), sizeof(e))) {
++        entries.push_back(e);
++    }
++    std::vector<PipelineCache::FixedState> states;
++    {
++        std::scoped_lock lock{parent.uber_mutex};
++        states = parent.fixed_states;
++    }
++    {
++        // How many fixed-function states to prebuild per shader (the first build compiles
++        // the shader in the driver; other states are expected to be cheap at runtime).
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.baked_states", v);
++        const std::size_t keep = v[0] ? static_cast<std::size_t>(atoi(v)) : 1;
++        // Prefer an opaque, depth tested state first.
++        std::stable_partition(states.begin(), states.end(), [](const PipelineCache::FixedState& f) {
++            return f.blending.blend_enable == 0 && f.depth_stencil.depth_test_enable.Value() != 0;
++        });
++        if (states.size() > keep) {
++            states.resize(keep);
++        }
++    }
++    if (entries.empty() || states.empty()) {
++        LOG_INFO(Render_Vulkan, "Baked precompile: {} setups, {} states, nothing to do",
++                 entries.size(), states.size());
++        return;
++    }
++    const auto start = std::chrono::steady_clock::now();
++    // 1. shader modules, in parallel
++    std::vector<Shader*> shaders(entries.size(), nullptr);
++    std::vector<u64> ids(entries.size(), 0);
++    const std::size_t sched0 = parent.shader_workers.WorkScheduled();
++    const std::size_t done0 = parent.shader_workers.WorkDone();
++    for (std::size_t n = 0; n < entries.size(); ++n) {
++        parent.shader_workers.QueueWork([this, &entries, &shaders, &ids, n] {
++            std::array<u32, 12> words{};
++            std::copy_n(entries[n].begin() + 1, 12, words.begin());
++            shaders[n] = parent.GetBakedShader(entries[n][0], words, &ids[n]);
++        });
++    }
++    const std::size_t queued = parent.shader_workers.WorkScheduled() - sched0;
++    while (!stop_loading && !Settings::values.gammaos_skip_preload &&
++           parent.shader_workers.WorkDone() - done0 < queued) {
++        if (callback) {
++            callback(VideoCore::LoadCallbackStage::Build, parent.shader_workers.WorkDone() - done0,
++                     queued + entries.size() * states.size(), "Baked shader");
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
++    // 2. pipelines for every known state
++    const std::size_t fsched0 = parent.fast_pipeline_workers.WorkScheduled();
++    const std::size_t fdone0 = parent.fast_pipeline_workers.WorkDone();
++    for (std::size_t n = 0;
++         n < entries.size() && !stop_loading && !Settings::values.gammaos_skip_preload; ++n) {
++        if (!shaders[n] || !shaders[n]->Handle()) {
++            continue;
++        }
++        for (const auto& st : states) {
++            PipelineInfo info{};
++            info.state.blending = st.blending;
++            info.state.attachments = st.attachments;
++            info.state.rasterization = st.rasterization;
++            info.state.rasterization.topology.Assign(Pica::PipelineRegs::TriangleTopology::List);
++            info.state.depth_stencil = st.depth_stencil;
++            info.state.vertex_layout = parent.sw_layout;
++            parent.UseTrivialVertexShader();
++            parent.UseTrivialGeometryShader();
++            parent.current_shaders[ProgramType::FS] = shaders[n];
++            parent.shader_hashes[ProgramType::FS] = ids[n];
++            for (u32 i = 0; i < MAX_SHADER_STAGES; i++) {
++                info.state.shader_ids[i] = parent.shader_hashes[i];
++            }
++            GraphicsPipeline* pipeline = GetPipeline(info);
++            if (pipeline && !pipeline->IsDone()) {
++                pipeline->TryBuild(false);
++            }
++        }
++    }
++    const std::size_t fqueued = parent.fast_pipeline_workers.WorkScheduled() - fsched0;
++    while (!stop_loading && !Settings::values.gammaos_skip_preload &&
++           parent.fast_pipeline_workers.WorkDone() - fdone0 < fqueued) {
++        if (callback) {
++            callback(VideoCore::LoadCallbackStage::Build,
++                     queued + parent.fast_pipeline_workers.WorkDone() - fdone0, queued + fqueued,
++                     "Baked pipeline");
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
++    LOG_INFO(Render_Vulkan, "Baked precompile: {} setups x {} states, {} pipelines built in {} ms",
++             entries.size(), states.size(), fqueued,
++             std::chrono::duration_cast<std::chrono::milliseconds>(
++                 std::chrono::steady_clock::now() - start)
++                 .count());
++}
++
+ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
+     const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout) {
+ 
+@@ -131,6 +244,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
+ 
+     const auto config_hash = config.Hash();
+ 
++
+     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
+     if (new_config) {
+ 
+@@ -282,6 +396,7 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
+ 
+     auto [it, new_pipeline] = graphics_pipelines.try_emplace(optimized_hash);
+     if (new_pipeline) {
++        parent.RecordFixedState(info.state);
+         if (!parent.instance.UseGeometryShaders() ||
+             parent.instance.IsFragmentShaderBarycentricSupported()) {
+             // If we don't need geometry shaders disable
+@@ -1458,6 +1573,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+             }
+ 
+             known_graphic_pipelines.emplace(curr.Id());
++            parent.RecordFixedState(entry->pl_info);
+             auto pl_hash_opt = entry->pl_info.OptimizedHash(parent.instance);
+ 
+             if (graphics_pipelines.find(pl_hash_opt) != graphics_pipelines.end()) {
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+index 568e9bc..0b1925e 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+@@ -39,6 +39,8 @@ public:
+         const Pica::RegsInternal& regs);
+ 
+     GraphicsPipeline* GetPipeline(const PipelineInfo& info);
++    void PrecompileBaked(const std::atomic_bool& stop_loading,
++                         const VideoCore::DiskResourceLoadCallback& callback);
+ 
+     /// Waits until the pipelines queued while loading the cache are built
+     void WaitLoadCachedPipelines();

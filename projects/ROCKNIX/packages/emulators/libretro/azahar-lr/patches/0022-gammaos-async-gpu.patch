@@ -1,0 +1,2337 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: async GPU worker
+
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 38b525a..bece37d 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -132,6 +132,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         return ResultStatus::ErrorNotInitialized;
+     }
+ 
++    // GammaOS async GPU: hand over the interrupts of command lists the worker finished.
++    if (gpu) {
++        gpu->AsyncPoll();
++    }
+ #ifdef ENABLE_GDBSTUB
+     if (GDBStub::IsServerEnabled()) {
+         // The break flag is only set if GDB is connected,
+@@ -216,6 +220,12 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         const u32 slot = save_state_slot;
+         save_state_request_status = SaveStateStatus::NONE;
+         LOG_INFO(Core, "Begin load of slot {}", slot);
++        // GammaOS async GPU: the worker must be done with the old memory before the state
++        // replaces it (its lists read guest memory; a list still running across the swap read
++        // wild vertex pointers: Kirby crashed at about one load in six).
++        if (gpu) {
++            gpu->AsyncDrain();
++        }
+         try {
+             System::LoadState(slot);
+             LOG_INFO(Core, "Load completed");
+@@ -291,7 +301,11 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
+         if (thread == nullptr) {
+             LOG_TRACE(Core_ARM11, "Core {} idling", current_core_to_execute->GetID());
+-            current_core_to_execute->GetTimer().Idle();
++            // GammaOS async GPU: nothing to run is usually a thread waiting for the GPU; let
++            // the worker finish (and its interrupts arrive) instead of skipping time ahead.
++            if (!(gpu && gpu->AsyncPending() && gpu->AsyncWaitProgress())) {
++                current_core_to_execute->GetTimer().Idle();
++            }
+             PrepareReschedule();
+         } else {
+             ExecuteCore(*current_core_to_execute, thread, tight_loop);
+diff --git a/src/core/hle/kernel/hle_ipc.cpp b/src/core/hle/kernel/hle_ipc.cpp
+index c72097e..123305e 100644
+--- a/src/core/hle/kernel/hle_ipc.cpp
++++ b/src/core/hle/kernel/hle_ipc.cpp
+@@ -116,6 +116,7 @@ std::shared_ptr<Event> HLERequestContext::SleepClientThread(
+ 
+     auto event = kernel.CreateEvent(Kernel::ResetType::OneShot, "HLE Pause Event: " + reason);
+     thread->status = ThreadStatus::WaitHleEvent;
++    thread->GammaWaitBegin("HLE:" + reason);
+     thread->wait_objects = {event};
+     event->AddWaitingThread(thread);
+ 
+diff --git a/src/core/hle/kernel/svc.cpp b/src/core/hle/kernel/svc.cpp
+index 87b2c5e..6718657 100644
+--- a/src/core/hle/kernel/svc.cpp
++++ b/src/core/hle/kernel/svc.cpp
+@@ -1,3 +1,6 @@
++#include <map>
++#include <sys/system_properties.h>
++#include <chrono>
+ // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+@@ -800,7 +803,23 @@ private:
+ 
+ /// Wait for a handle to synchronize, timeout after the specified nanoseconds
+ Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
+-    auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
++
++    // GammaOS diagnostics (sys.gammaos.azahar_nano.gx_log=1): long waits with a timeout.
++    if (nano_seconds >= 100000000 && nano_seconds < 20000000000LL) {
++        static bool on = false;
++        static u32 polls = 0;
++        if ((polls++ & 0xF) == 0) {
++            char v[92] = {};
++            __system_property_get("sys.gammaos.azahar_nano.gx_log", v);
++            on = v[0] == '1';
++        }
++        if (on && nano_seconds >= 100000000 && nano_seconds < 20000000000LL) {
++            auto obj = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
++            LOG_INFO(Kernel_SVC, "gx waitsync1 {} ms on {}:{} by thread {}", nano_seconds / 1000000,
++                     obj ? obj->GetTypeName() : "?", obj ? obj->GetName() : "?",
++                     kernel.GetCurrentThreadManager().GetCurrentThread()->GetName());
++        }
++    }    auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
+     Thread* thread = kernel.GetCurrentThreadManager().GetCurrentThread();
+     R_UNLESS(object, ResultInvalidHandle);
+ 
+@@ -813,6 +832,7 @@ Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
+         thread->wait_objects = {object};
+         object->AddWaitingThread(SharedFrom(thread));
+         thread->status = ThreadStatus::WaitSynchAny;
++        thread->GammaWaitBegin(object->GetTypeName() + ":" + object->GetName());
+ 
+         // Create an event to wake the thread up after the specified nanosecond delay has passed
+         thread->WakeAfterDelay(nano_seconds);
+@@ -876,6 +896,7 @@ Result SVC::WaitSynchronizationN(s32* out, VAddr handles_address, s32 handle_cou
+ 
+         // Put the thread to sleep
+         thread->status = ThreadStatus::WaitSynchAll;
++        thread->GammaWaitBegin("all:" + (objects.empty() ? std::string("?") : objects.front()->GetTypeName() + ":" + objects.front()->GetName()));
+ 
+         // Add the thread to each of the objects' waiting threads.
+         for (auto& object : objects) {
+@@ -918,6 +939,7 @@ Result SVC::WaitSynchronizationN(s32* out, VAddr handles_address, s32 handle_cou
+ 
+         // Put the thread to sleep
+         thread->status = ThreadStatus::WaitSynchAny;
++        thread->GammaWaitBegin("any:" + (objects.empty() ? std::string("?") : objects.front()->GetTypeName() + ":" + objects.front()->GetName()));
+ 
+         // Add the thread to each of the objects' waiting threads.
+         for (std::size_t i = 0; i < objects.size(); ++i) {
+diff --git a/src/core/hle/kernel/thread.cpp b/src/core/hle/kernel/thread.cpp
+index 5750e16..7908469 100644
+--- a/src/core/hle/kernel/thread.cpp
++++ b/src/core/hle/kernel/thread.cpp
+@@ -8,9 +8,11 @@
+ #include <boost/serialization/unordered_map.hpp>
+ #include <boost/serialization/vector.hpp>
+ #include <boost/serialization/weak_ptr.hpp>
++#include <sys/system_properties.h>
+ #include "common/archives.h"
+ #include "common/assert.h"
+ #include "common/common_types.h"
++#include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
+ #include "common/serialization/boost_flat_set.h"
+ #include "common/settings.h"
+@@ -294,6 +296,25 @@ void ThreadManager::ThreadWakeupCallback(u64 thread_id, s64 cycles_late) {
+         thread->status == ThreadStatus::WaitSynchAll || thread->status == ThreadStatus::WaitArb ||
+         thread->status == ThreadStatus::WaitHleEvent) {
+ 
++        // GammaOS diagnostics (sys.gammaos.azahar_nano.gx_log=1): a wait that timed out, with
++        // what it waited for.
++        {
++            static bool on = false;
++            static u32 polls = 0;
++            if ((polls++ & 0xF) == 0) {
++                char v[92] = {};
++                __system_property_get("sys.gammaos.azahar_nano.gx_log", v);
++                on = v[0] == '1';
++            }
++            if (on) {
++                std::string objs;
++                for (auto& object : thread->wait_objects) {
++                    objs += " " + object->GetTypeName() + ":" + object->GetName();
++                }
++                LOG_INFO(Kernel, "gx wait timeout: thread {} ({}) status {} on{}", thread->GetName(),
++                         thread->GetObjectId(), static_cast<int>(thread->status), objs);
++            }
++        }
+         // Invoke the wakeup callback before clearing the wait objects
+         if (thread->wakeup_callback)
+             thread->wakeup_callback->WakeUp(ThreadWakeupReason::Timeout, thread, nullptr);
+@@ -318,7 +339,38 @@ void Thread::WakeAfterDelay(s64 nanoseconds, bool thread_safe_mode) {
+                                                core, thread_safe_mode);
+ }
+ 
++// GammaOS diagnostics: sys.gammaos.azahar_nano.gx_log=1 (polled).
++bool GammaWaitLogOn() {
++    static bool on = false;
++    static u32 polls = 0;
++    if ((polls++ & 0xF) == 0) {
++        char v[92] = {};
++        __system_property_get("sys.gammaos.azahar_nano.gx_log", v);
++        on = v[0] == '1';
++    }
++    return on;
++}
++
++void Thread::GammaWaitBegin(const std::string& what) {
++    if (GammaWaitLogOn()) {
++        gamma_wait_t0 = std::chrono::steady_clock::now();
++        gamma_wait_what = what;
++    } else {
++        gamma_wait_t0 = {};
++    }
++}
++
+ void Thread::ResumeFromWait() {
++    if (gamma_wait_t0.time_since_epoch().count() != 0) {
++        const auto ms = std::chrono::duration<double, std::milli>(
++                            std::chrono::steady_clock::now() - gamma_wait_t0)
++                            .count();
++        if (ms > 100.0 && GammaWaitLogOn()) {
++            LOG_INFO(Kernel, "gx long wait: thread {} waited {:.0f} ms on {}", GetName(), ms,
++                     gamma_wait_what);
++        }
++        gamma_wait_t0 = {};
++    }
+     ASSERT_MSG(wait_objects.empty(), "Thread is waking up while waiting for objects");
+ 
+     switch (status) {
+diff --git a/src/core/hle/kernel/thread.h b/src/core/hle/kernel/thread.h
+index 5bd73ec..ba79f22 100644
+--- a/src/core/hle/kernel/thread.h
++++ b/src/core/hle/kernel/thread.h
+@@ -10,6 +10,7 @@
+ 
+ #include <memory>
+ #include <span>
++#include <chrono>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -305,6 +306,7 @@ public:
+      * Resumes a thread from waiting
+      */
+     void ResumeFromWait();
++    void GammaWaitBegin(const std::string& what);
+ 
+     /**
+      * Schedules an event to wake up the specified thread after the specified delay
+@@ -403,6 +405,11 @@ public:
+     /// passed to WaitSynchronization1/N.
+     std::vector<std::shared_ptr<WaitObject>> wait_objects{};
+ 
++    /// GammaOS diagnostics (sys.gammaos.azahar_nano.gx_log): when this wait began (host time)
++    /// and what it waits for, logged at wake-up when the wait took more than 100 ms.
++    std::chrono::steady_clock::time_point gamma_wait_t0{};
++    std::string gamma_wait_what;
++
+     VAddr wait_address; ///< If waiting on an AddressArbiter, this is the arbitration address
+ 
+     std::string name{};
+diff --git a/src/core/hle/service/gsp/gsp_gpu.cpp b/src/core/hle/service/gsp/gsp_gpu.cpp
+index 5c44df9..bed4214 100644
+--- a/src/core/hle/service/gsp/gsp_gpu.cpp
++++ b/src/core/hle/service/gsp/gsp_gpu.cpp
+@@ -1,3 +1,5 @@
++#include <sys/system_properties.h>
++#include <chrono>
+ // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+@@ -235,15 +237,13 @@ static Result WriteHWRegsWithMask(u32 base_address, u32 size_in_bytes, std::span
+     std::size_t offset = 0;
+     while (size_in_bytes > 0) {
+         const u32 reg_address = base_address + REGS_BEGIN;
+-        u32 reg_value = gpu.ReadReg(reg_address);
+ 
+         u32 value, mask;
+         std::memcpy(&value, &data[offset], sizeof(u32));
+         std::memcpy(&mask, &masks[offset], sizeof(u32));
+ 
+         // Update the current value of the register only for set mask bits
+-        reg_value = (reg_value & ~mask) | (value & mask);
+-        gpu.WriteReg(reg_address, reg_value);
++        gpu.WriteRegMasked(reg_address, value, mask);
+ 
+         size_in_bytes -= 4;
+         offset += 4;
+@@ -734,9 +734,20 @@ void Service::GSP::GSP_GPU::ProcessPendingInterruptImpl(InterruptId interrupt_id
+     const bool is_pdc = interrupt_id == InterruptId::PDC0 || interrupt_id == InterruptId::PDC1;
+     auto* interrupt_relay_queue = GetInterruptRelayQueue(thread_id);
+ 
++    // GammaOS diagnostics (sys.gammaos.azahar_nano.gx_log=1, polled): every interrupt queued
++    // for the game with the backlog it joins, and every one dropped (queue full, PDC held back).
++    static bool gx_log = false;
++    static u32 gx_polls = 0;
++    if ((gx_polls++ & 0x3F) == 0) {
++        char v[92] = {};
++        __system_property_get("sys.gammaos.azahar_nano.gx_log", v);
++        gx_log = v[0] == '1';
++    }
+     auto queue_interrupt = [&]() {
+         if (interrupt_relay_queue->number_interrupts >= InterruptRelayQueue::max_slots) {
+             interrupt_relay_queue->error_code = InterruptRelayQueue::queue_full_error;
++            LOG_WARNING(Service_GSP, "gx irq {} dropped: relay queue full (thread {})",
++                        static_cast<int>(interrupt_id), thread_id);
+         } else {
+             u8 next = interrupt_relay_queue->index;
+             next += interrupt_relay_queue->number_interrupts;
+@@ -747,6 +758,11 @@ void Service::GSP::GSP_GPU::ProcessPendingInterruptImpl(InterruptId interrupt_id
+             interrupt_relay_queue->slot[next] = interrupt_id;
+ 
+             interrupt_event->Signal();
++            if (gx_log) {
++                LOG_INFO(Service_GSP, "gx irq {} queued, backlog {} (thread {})",
++                         static_cast<int>(interrupt_id), interrupt_relay_queue->number_interrupts,
++                         thread_id);
++            }
+         }
+     };
+ 
+@@ -760,6 +776,11 @@ void Service::GSP::GSP_GPU::ProcessPendingInterruptImpl(InterruptId interrupt_id
+                 } else {
+                     interrupt_relay_queue->missed_PDC1++;
+                 }
++                if (gx_log) {
++                    LOG_INFO(Service_GSP, "gx irq {} held back: backlog {} (thread {})",
++                             static_cast<int>(interrupt_id),
++                             interrupt_relay_queue->number_interrupts, thread_id);
++                }
+             } else {
+                 queue_interrupt();
+             }
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 0d2e78a..a57d5be 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -956,6 +956,18 @@ u8* MemorySystem::GetPhysicalPointer(PAddr address) {
+     return target_mem.backing_mem->get()->GetPtr() + offset_into_region;
+ }
+ 
++std::pair<u8*, std::size_t> MemorySystem::GetPhysicalSpan(PAddr address) {
++    const auto& target_mem = GetPhysMemRegionInfo(address);
++
++    if (!target_mem.valid()) [[unlikely]] {
++        return {nullptr, 0};
++    }
++
++    const u32 offset_into_region = address - target_mem.region_start;
++    BackingMem* const backing = target_mem.backing_mem->get();
++    return {backing->GetPtr() + offset_into_region, backing->GetSize() - offset_into_region};
++}
++
+ MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
+     const auto& target_mem = GetPhysMemRegionInfo(address);
+ 
+diff --git a/src/core/memory.h b/src/core/memory.h
+index b685389..bbc7651 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -689,6 +689,10 @@ public:
+     /// Returns a reference to the memory region beginning at the specified physical address
+     MemoryRef GetPhysicalRef(PAddr address);
+ 
++    /// GammaOS: the host pointer of a physical address and the bytes up to the end of its
++    /// region, without the reference counting of a MemoryRef ({nullptr, 0} when unmapped).
++    std::pair<u8*, std::size_t> GetPhysicalSpan(PAddr address);
++
+     /// Determines if the given VAddr is valid for the specified process.
+     bool IsValidVirtualAddress(const Kernel::Process& process, VAddr vaddr);
+ 
+diff --git a/src/video_core/gammaos_snapshot.h b/src/video_core/gammaos_snapshot.h
+new file mode 100644
+index 0000000..1dce851
+--- /dev/null
++++ b/src/video_core/gammaos_snapshot.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 GammaOS
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++#include <algorithm>
++#include <memory>
++#include <vector>
++#include "common/common_types.h"
++
++namespace VideoCore::GammaSnapshot {
++
++/**
++ * GammaOS async GPU mode 3: the vertex and index data a command list reads, copied when the
++ * guest submitted the list. The guest gets the list's interrupt at submit and may reuse those
++ * buffers before the worker runs the list; the worker's reads come from here instead.
++ */
++struct Range {
++    PAddr addr;
++    u32 size;
++    std::vector<u8> bytes;
++};
++
++struct Snapshot {
++    std::vector<Range> ranges; // sorted by addr, non-overlapping
++};
++
++/// The snapshot of the list the current thread is running (worker only), or nullptr.
++extern thread_local const Snapshot* t_active;
++/// Keeps t_active's bytes alive: a copy of it in a deferred command (a vertex copy run on the
++/// Vulkan worker thread) holds the snapshot until that command has run.
++extern thread_local std::shared_ptr<const void> t_owner;
++
++/// The snapshot bytes for [addr, addr + size) when the active snapshot holds them all.
++inline const u8* Find(PAddr addr, u32 size) {
++    const Snapshot* s = t_active;
++    if (!s || s->ranges.empty()) {
++        return nullptr;
++    }
++    auto it = std::upper_bound(s->ranges.begin(), s->ranges.end(), addr,
++                               [](PAddr a, const Range& r) { return a < r.addr; });
++    if (it == s->ranges.begin()) {
++        return nullptr;
++    }
++    --it;
++    if (addr >= it->addr && static_cast<u64>(addr) + size <= static_cast<u64>(it->addr) + it->size) {
++        return it->bytes.data() + (addr - it->addr);
++    }
++    return nullptr;
++}
++
++} // namespace VideoCore::GammaSnapshot
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index 9a9cd13..b8110d7 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -101,6 +101,655 @@ public:
+     }
+ };
+ 
++namespace GammaSnapshot {
++thread_local const Snapshot* t_active = nullptr;
++thread_local std::shared_ptr<const void> t_owner;
++}
++
++// Intervals a list's draws read, collected while the list is walked at submit.
++struct GPU::DrawRanges {
++    std::vector<std::pair<PAddr, u32>> intervals;
++    u64 total = 0;
++};
++
++namespace {
++// True on the GPU worker thread (it never waits for itself).
++thread_local bool t_gpu_worker = false;
++// Diagnostics: P3D interrupts the worker raised (credited or not), per thread.
++thread_local u32 t_worker_p3d = 0;
++
++constexpr std::array<u32, 16> kMaskBytes = {
++    0x00000000, 0x000000FF, 0x0000FF00, 0x0000FFFF, 0x00FF0000, 0x00FF00FF, 0x00FFFF00, 0x00FFFFFF,
++    0xFF000000, 0xFF0000FF, 0xFF00FF00, 0xFF00FFFF, 0xFFFF0000, 0xFFFF00FF, 0xFFFFFF00, 0xFFFFFFFF,
++};
++constexpr u64 kSnapshotCap = 16u * 1024 * 1024; // per list, bytes
++
++// Diagnostics: sys.gammaos.azahar_nano.gx_log=1 (polled every 256 calls) logs the GSP command
++// stream as the emulation thread issues it, and the worker's uncredited interrupts.
++bool GxLogOn() {
++    // async_gpu_nolog=1: the switch is never polled (cost measurement).
++    static const bool never = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_nolog", v);
++        return v[0] == '1';
++    }();
++    if (never) {
++        return false;
++    }
++    static std::atomic<bool> on{false};
++    static std::atomic<u32> polls{0};
++    if ((polls.fetch_add(1) & 0xF) == 0) {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.gx_log", v);
++        on.store(v[0] == '1');
++    }
++    return on.load();
++}
++// The GPU whose worker AsyncGpuDrain waits for (one emulated system per process).
++std::atomic<GPU*> s_async_gpu{nullptr};
++} // Anonymous namespace
++
++// GammaOS async GPU worker: a FIFO of GPU jobs run on one thread, and the interrupts those
++// jobs raise, held for the emulation thread. Mode 1 (persist.gammaos.azahar_nano.async_gpu=1)
++// queues command lists only and every other GPU access waits for the worker first; mode 2
++// (async_gpu=2) queues every GSP register write and GPU command as well, in order, so a game
++// that writes the next list's registers while the previous list runs (Kirby: Planet Robobot,
++// 8 lists a frame submitted through WriteHWRegs) no longer waits for that list at each write.
++// Only reads of GPU state, CPU accesses to GPU memory and the vblank wait for the worker.
++struct GPU::Async {
++    std::thread thread;
++    std::mutex mutex;
++    std::condition_variable work_cv;
++    std::condition_variable idle_cv;
++    std::deque<std::function<void()>> jobs;
++    bool busy = false;
++    bool stop = false;
++    int mode = 1;
++    // Mode 3: the interrupts of a queued list, fill or transfer are raised when the guest
++    // submits it (the guest goes on while the worker draws); each one is a credit that drops
++    // the same interrupt when the worker raises it. The lists are copied at submit time, and
++    // shadow holds the GSP register writes as the emulation thread issued them (the worker
++    // applies them later), for the addresses and sizes those decisions need.
++    bool eager = false;
++    std::array<std::atomic<int>, static_cast<std::size_t>(Service::GSP::InterruptId::COUNT)>
++        credit{};
++    std::unique_ptr<Pica::PicaCore::Regs> shadow;
++    // The PICA internal registers as the submitted lists leave them (replayed at submit),
++    // seeded from the real ones whenever the queue is empty.
++    std::unique_ptr<Pica::RegsInternal> shadow_internal;
++    std::atomic<int> pending{0};
++    std::atomic<u64> done{0}; // jobs finished, for the progress wait
++
++    std::mutex interrupt_mutex;
++    std::vector<std::pair<Service::GSP::InterruptId, u64>> interrupts;
++    std::atomic<int> interrupt_count{0};  // lets the per-slice poll skip the lock
++    Service::GSP::InterruptHandler deliver;
++
++    void Run(const char* name = "AzaharGpu", bool draw_stage = false) {
++        t_gpu_worker = true;
++        pthread_setname_np(pthread_self(), name);
++        // Same priority as the emulation thread: the two run side by side.
++        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -10);
++        std::unique_lock lock{mutex};
++        while (true) {
++            work_cv.wait(lock, [this] { return stop || !jobs.empty(); });
++            if (jobs.empty()) {
++                break;
++            }
++            auto job = std::move(jobs.front());
++            jobs.pop_front();
++            busy = true;
++            lock.unlock();
++            job();
++            lock.lock();
++            busy = false;
++            pending.fetch_sub(1, std::memory_order_release);
++            done.fetch_add(1, std::memory_order_release);
++            // Every finished job wakes a progress wait; an empty queue wakes a drain.
++            idle_cv.notify_all();
++        }
++    }
++
++    // Waits until the worker finished at least one more job (or ran dry), then returns: the
++    // emulation thread idles with every emulated thread waiting on a GPU interrupt, and the
++    // interrupt of the job that just finished may be what one of them waits for.
++    void WaitProgress() {
++        const u64 seen = done.load(std::memory_order_acquire);
++        std::unique_lock lock{mutex};
++        idle_cv.wait(lock, [&] {
++            return (jobs.empty() && !busy) || done.load(std::memory_order_acquire) != seen ||
++                   interrupt_count.load(std::memory_order_acquire) != 0;
++        });
++    }
++
++    void Enqueue(std::function<void()> job) {
++        {
++            std::scoped_lock lock{mutex};
++            jobs.push_back(std::move(job));
++            pending.fetch_add(1, std::memory_order_release);
++        }
++        work_cv.notify_one();
++    }
++
++    void WaitIdle() {
++        std::unique_lock lock{mutex};
++        idle_cv.wait(lock, [this] { return jobs.empty() && !busy; });
++    }
++
++    // Waits until at most n jobs are queued or running.
++    void WaitPendingAtMost(int n) {
++        std::unique_lock lock{mutex};
++        idle_cv.wait(lock, [this, n] { return pending.load(std::memory_order_acquire) <= n; });
++    }
++
++    // Returns how many interrupts it delivered.
++    std::size_t Deliver() {
++        if (interrupt_count.load(std::memory_order_acquire) == 0) {
++            return 0;
++        }
++        std::vector<std::pair<Service::GSP::InterruptId, u64>> ready;
++        {
++            std::scoped_lock lock{interrupt_mutex};
++            ready.swap(interrupts);
++            interrupt_count.store(0, std::memory_order_release);
++        }
++        for (const auto& [id, delay] : ready) {
++            if (deliver) {
++                deliver(id, delay);
++            }
++            if (GxLogOn()) {
++                LOG_INFO(HW_GPU, "gx delivered worker interrupt {}", static_cast<int>(id));
++            }
++        }
++        return ready.size();
++    }
++};
++
++void AsyncGpuDrain() {
++    if (GPU* gpu = s_async_gpu.load(std::memory_order_acquire)) {
++        gpu->AsyncDrain(__builtin_return_address(0));
++    }
++}
++
++// Diagnostics: which callers had to wait for the worker, how often, how long (logged
++// every two seconds with persist.gammaos.azahar_nano.async_gpu_log=1).
++namespace {
++struct WaitSite {
++    void* site;
++    u32 count;
++    double ms;
++};
++std::vector<WaitSite> s_wait_sites;
++std::chrono::steady_clock::time_point s_wait_log_last{};
++} // Anonymous namespace
++
++void GPU::AsyncDrain(void* caller) {
++    if (!async || t_gpu_worker) {
++        return;
++    }
++    if (async->pending.load(std::memory_order_acquire) != 0) {
++        static const bool log = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("persist.gammaos.azahar_nano.async_gpu_log", v);
++            return v[0] == '1';
++        }();
++        if (log) {
++            const auto t0 = std::chrono::steady_clock::now();
++            async->WaitIdle();
++            const auto t1 = std::chrono::steady_clock::now();
++            void* site = caller ? caller : __builtin_return_address(0);
++            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++            auto it = std::find_if(s_wait_sites.begin(), s_wait_sites.end(),
++                                   [site](const WaitSite& w) { return w.site == site; });
++            if (it == s_wait_sites.end()) {
++                s_wait_sites.push_back({site, 1, ms});
++            } else {
++                it->count++;
++                it->ms += ms;
++            }
++            if (t1 - s_wait_log_last > std::chrono::seconds(2)) {
++                s_wait_log_last = t1;
++                std::string line;
++                for (const auto& w : s_wait_sites) {
++                    Dl_info info{};
++                    if (dladdr(w.site, &info) && info.dli_fbase) {
++                        line += fmt::format(
++                            " {}+{:#x}:{}x/{:.1f}ms", info.dli_sname ? info.dli_sname : "lib",
++                            reinterpret_cast<uintptr_t>(w.site) -
++                                reinterpret_cast<uintptr_t>(info.dli_sname ? info.dli_saddr
++                                                                           : info.dli_fbase),
++                            w.count, w.ms);
++                    } else {
++                        line += fmt::format(" {}:{}x/{:.1f}ms", w.site, w.count, w.ms);
++                    }
++                }
++                LOG_INFO(HW_GPU, "async GPU waits:{}", line);
++                s_wait_sites.clear();
++            }
++        } else {
++            async->WaitIdle();
++        }
++    }
++    async->Deliver();
++}
++
++void GPU::AsyncPoll() {
++    if (!async || t_gpu_worker) {
++        return;
++    }
++    async->Deliver();
++}
++
++bool GPU::AsyncWaitProgress() {
++    if (!async || t_gpu_worker) {
++        return false;
++    }
++    // Mode 3: the guest already has the interrupts of everything queued, so an idle run loop
++    // is a real idle (the clock may skip ahead); waiting for the worker's current job here
++    // cost Kirby 7 ms a frame (an idle after every SleepThread storm, each up to a list long).
++    if (async->eager) {
++        return async->Deliver() != 0;
++    }
++    if (async->pending.load(std::memory_order_acquire) != 0) {
++        if (async->mode >= 2) {
++            async->WaitProgress();
++        } else {
++            async->WaitIdle();
++        }
++    }
++    return async->Deliver() != 0;
++}
++
++bool GPU::AsyncQueued() const {
++    return async && async->mode >= 2 && !t_gpu_worker;
++}
++
++// Mode 3: raise an interrupt now for work just queued; the worker's own one is dropped.
++void GPU::EagerSignal(Service::GSP::InterruptId id, u32 count) {
++    // Raised from inside the guest's GSP call: on hardware no interrupt can land before that
++    // call returns, and Kirby: Planet Robobot crawled at 1 fps when one did (a wait of a second
++    // per frame). A short emulated delay puts it after the return.
++    // persist.gammaos.azahar_nano.async_gpu_irq_us: that delay in microseconds (default 50).
++    static const u64 delay_ns = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_irq_us", v);
++        return (v[0] ? static_cast<u64>(atoi(v)) : 50u) * 1000u;
++    }();
++    // The GSP drops interrupt delays unless 3DS GPU timings are simulated, so the delay is a
++    // core timing event of the GPU's own.
++    for (u32 i = 0; i < count; i++) {
++        async->credit[static_cast<std::size_t>(id)].fetch_add(1, std::memory_order_acq_rel);
++        if (delay_ns == 0 || !impl->eager_event) {
++            impl->signal_interrupt(id, 0);
++        } else {
++            impl->Timing().ScheduleEvent(nsToCycles(static_cast<s64>(delay_ns)), impl->eager_event,
++                                         static_cast<uintptr_t>(id));
++        }
++    }
++}
++
++// Mode 3: copies a command list the guest just submitted and counts the interrupts it will
++// raise (writes of the irq_request register: one P3D each, as HandleSpecialReg raises them).
++GPU::CmdListCopy GPU::CopyCmdList(PAddr addr, u32 size, u32& irqs, u32 depth,
++                                  DrawRanges* ranges, u32* cb_parent,
++                                  std::vector<PAddr>* visited) {
++    irqs = 0;
++    CmdListCopy copy{addr, size, {}, {}, {}};
++    // Kirby's frame is a linked list of passes (launcher -> list in VRAM -> launcher -> ...,
++    // two levels per pass, the irq_request at the very end): the chain is followed as far as
++    // the worker follows it, with a loop guard instead of a depth of 4.
++    std::vector<PAddr> visited_local;
++    if (!visited) {
++        visited = &visited_local;
++    }
++    if (std::find(visited->begin(), visited->end(), addr) != visited->end()) {
++        return copy; // a cycle: the worker would spin too, nothing sane to copy
++    }
++    visited->push_back(addr);
++    auto& words = copy.words;
++    // Top level: the register shadow starts from the real registers when nothing is queued
++    // (the worker is idle, nothing writes them), the draws' ranges are collected and copied.
++    DrawRanges local;
++    const bool top = ranges == nullptr;
++    if (top) {
++        ranges = &local;
++        if (async && async->eager && async->pending.load(std::memory_order_acquire) == 0) {
++            std::memcpy(async->shadow_internal.get(), &impl->pica.regs.internal,
++                        sizeof(Pica::RegsInternal));
++        }
++    }
++    Pica::RegsInternal& sh = *async->shadow_internal;
++    // The declared size is the buffer, not the list: it may run past the end of the physical
++    // region (clamped here). A list can hold several irq_requests without autostop (Kirby:
++    // Planet Robobot froze when the copy ended at the first one), so the whole buffer is
++    // copied and every irq_request counted.
++    const auto [src, avail] = impl->memory.GetPhysicalSpan(addr);
++    if (!src || size == 0 || avail < sizeof(u32)) {
++        return copy;
++    }
++    const u32 n = static_cast<u32>(std::min<std::size_t>(size, avail) / sizeof(u32));
++    const u32* in = reinterpret_cast<const u32*>(src);
++    constexpr u32 irq_request_id = 0x10;
++    // Command buffer registers a list may write to start another list (size0 size1 addr0
++    // addr1 trigger0 trigger1), seeded from the GSP writes the shadow saw.
++    // The GSP shadow is the GPU register file (the internal block sits past 0x400 in it); the
++    // command ids inside a list are internal register indices (trigger[0] = 0x23C). Comparing
++    // list ids against the GPU-file index never matched: chained lists were never copied nor
++    // credited, so the worker read them from guest memory the game had rewritten (garbage
++    // lists) and raised their interrupts without credit (the game's count drifted, and it
++    // stalled once the CacheFlush drain no longer hid it).
++    constexpr u32 cb_first = GPU_REG_INDEX(internal.pipeline.command_buffer.size[0]);
++    constexpr u32 cb_first_int = PICA_REG_INDEX(pipeline.command_buffer.size[0]);
++    constexpr u32 cb_trigger0_int = PICA_REG_INDEX(pipeline.command_buffer.trigger[0]);
++    // The command buffer registers are one state the chained lists share: a launcher writes
++    // addr[1]/size[1], the list it starts fires trigger[1] (Kirby: launcher -> list in VRAM ->
++    // 0x20-byte trailer that holds the irq_request). Re-seeding them per depth lost the
++    // trailer (address 0, never copied, its interrupt never credited).
++    u32 cb_local[6] = {};
++    u32* cb = cb_parent ? cb_parent : cb_local;
++    if (!cb_parent && async && async->shadow) {
++        for (u32 k = 0; k < 6; k++) {
++            cb[k] = async->shadow->reg_array[cb_first + k];
++        }
++    }
++    constexpr u32 draw_id = PICA_REG_INDEX(pipeline.trigger_draw);
++    constexpr u32 draw_indexed_id = PICA_REG_INDEX(pipeline.trigger_draw_indexed);
++    const auto on_draw = [&](bool indexed) {
++        if (ranges->total >= kSnapshotCap) {
++            return;
++        }
++        const auto& va = sh.pipeline.vertex_attributes;
++        const PAddr base = va.GetPhysicalBaseAddress();
++        const u32 count = sh.pipeline.num_vertices;
++        if (base == 0 || count == 0) {
++            return;
++        }
++        u32 vmin, vmax;
++        if (indexed) {
++            const u32 isize = sh.pipeline.index_array.format != 0 ? 2 : 1;
++            const PAddr iaddr = base + sh.pipeline.index_array.offset;
++            const auto [ip, avail] = impl->memory.GetPhysicalSpan(iaddr);
++            if (!ip || avail < static_cast<std::size_t>(count) * isize) {
++                return;
++            }
++            ranges->intervals.emplace_back(iaddr, count * isize);
++            ranges->total += count * isize;
++            vmin = 0xFFFF;
++            vmax = 0;
++            if (isize == 2) {
++                const u16* p16 = reinterpret_cast<const u16*>(ip);
++                for (u32 i = 0; i < count; i++) {
++                    vmin = std::min<u32>(vmin, p16[i]);
++                    vmax = std::max<u32>(vmax, p16[i]);
++                }
++            } else {
++                for (u32 i = 0; i < count; i++) {
++                    vmin = std::min<u32>(vmin, ip[i]);
++                    vmax = std::max<u32>(vmax, ip[i]);
++                }
++            }
++        } else {
++            vmin = sh.pipeline.vertex_offset;
++            vmax = sh.pipeline.vertex_offset + count - 1;
++        }
++        const u32 vnum = vmax - vmin + 1;
++        for (const auto& loader : va.attribute_loaders) {
++            if (loader.component_count == 0 || loader.byte_count == 0) {
++                continue;
++            }
++            const PAddr daddr = base + loader.data_offset + vmin * loader.byte_count;
++            const u32 dsize = loader.byte_count * vnum;
++            ranges->intervals.emplace_back(daddr, dsize);
++            ranges->total += dsize;
++        }
++    };
++    // GammaOS: the credit must equal what the worker will raise for this list, as
++    // HandleSpecialReg does: a P3D only when a byte of the written irq_request equals one of
++    // irq_compare, and the list stops there when irq_autostop is set (words past that point are
++    // never run, so they neither count nor contribute draws to the snapshot). Counting every
++    // irq_request word in the buffer (the old behaviour, async_gpu_exact_irq=0) credited
++    // interrupts the worker never raised and missed none it did, which let the credits drift
++    // against the game's own count once the CacheFlush drain no longer resynchronised them.
++    static const bool exact_irq = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_exact_irq", v);
++        return v[0] != '0';
++    }();
++    // async_gpu_chain_copy=1: chained lists are copied and counted at submit. Default off:
++    // Kirby's frame is a GPU command ring the game extends while the worker consumes it (900
++    // hops per launcher on average, addresses reused within one run), which no submit-time
++    // copy can capture; the worker reads chains live and the CacheFlush drain bounds its lag.
++    // Copying what exists at submit only costs the emulation thread (build 62: 47.7 fps
++    // against 51.5).
++    static const bool chain_copy = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_chain_copy", v);
++        return v[0] == '1';
++    }();
++    bool stop = false;
++    const auto any_byte_match = [](u32 a, u32 b) {
++        return ((a & 0xFF) == (b & 0xFF)) || (((a >> 8) & 0xFF) == ((b >> 8) & 0xFF)) ||
++               (((a >> 16) & 0xFF) == ((b >> 16) & 0xFF)) ||
++               (((a >> 24) & 0xFF) == ((b >> 24) & 0xFF));
++    };
++    const auto on_write = [&](u32 id, u32 value, u32 mask) {
++        if (stop) {
++            return;
++        }
++        if (id < Pica::RegsInternal::NUM_REGS) {
++            const u32 m = kMaskBytes[mask & 0xF];
++            sh.reg_array[id] = (sh.reg_array[id] & ~m) | (value & m);
++        }
++        if (id == irq_request_id) {
++            if (!exact_irq) {
++                irqs++;
++            } else if (any_byte_match(sh.reg_array[id], sh.irq_compare)) {
++                irqs++;
++                if (sh.irq_autostop) {
++                    stop = true;
++                }
++            } else if (GxLogOn()) {
++                LOG_INFO(HW_GPU, "gx irq_request {:08X} (mask {:X}) no match with compare {:08X}",
++                         sh.reg_array[id], mask, sh.irq_compare);
++            }
++        } else if (id == draw_id || id == draw_indexed_id) {
++            on_draw(id == draw_indexed_id);
++        } else if (id >= cb_first_int && id < cb_first_int + 6) {
++            cb[id - cb_first_int] = value;
++            // PicaCore::HandleSpecialReg moves its cursor to the named list on ANY write of a
++            // trigger register (no value check): an empty or null target ends processing there.
++            // The replay mirrors that: the parent's remaining words never run, and a target
++            // with no size is the end of the chain.
++            if ((id == cb_trigger0_int || id == cb_trigger0_int + 1) && exact_irq) {
++                const u32 slot = id - cb_trigger0_int;
++                const PAddr caddr = cb[2 + slot] << 3;
++                const u32 csize = cb[slot] << 3;
++                if (GxLogOn()) {
++                    LOG_INFO(HW_GPU, "gx chain depth {} slot {} value {} -> {:08X}/{:X}", depth,
++                             slot, value, caddr, csize);
++                }
++                stop = true;
++                if (caddr != 0 && csize != 0 && depth < 64 && chain_copy) {
++                    u32 cirqs = 0;
++                    copy.chained.push_back(CopyCmdList(caddr, csize, cirqs, depth + 1, ranges, cb, visited));
++                    irqs += cirqs;
++                }
++                return;
++            }
++            if ((id == cb_trigger0_int || id == cb_trigger0_int + 1) && value != 0 && depth < 64) {
++                const u32 slot = id - cb_trigger0_int;
++                const PAddr caddr = cb[2 + slot] << 3;
++                const u32 csize = cb[slot] << 3;
++                if (GxLogOn()) {
++                    const auto [cp, cavail] = impl->memory.GetPhysicalSpan(caddr);
++                    LOG_INFO(HW_GPU, "gx chain depth {} slot {} {:08X}/{:X} span {} avail {:X}",
++                             depth, slot, caddr, csize, cp != nullptr, cavail);
++                }
++                if (caddr != 0 && csize != 0 && chain_copy) {
++                    // async_gpu_chain_credit=0: a chained list is copied but its interrupt
++                    // waits for the worker (build 14 behaviour, 53 fps on Kirby).
++                    static const bool chain_credit = [] {
++                        char v[PROP_VALUE_MAX] = {};
++                        __system_property_get("persist.gammaos.azahar_nano.async_gpu_chain_credit", v);
++                        return v[0] != '0';
++                    }();
++                    u32 cirqs = 0;
++                    copy.chained.push_back(CopyCmdList(caddr, csize, cirqs, depth + 1, ranges, cb, visited));
++                    if (GxLogOn()) {
++                        const auto& cw = copy.chained.back().words;
++                        std::string w;
++                        for (std::size_t k = 0; k < cw.size() && k < 16; k++) {
++                            w += fmt::format(" {:08X}", cw[k]);
++                        }
++                        LOG_INFO(HW_GPU, "gx chain copied {:08X}: {} words, {} irqs, compare {:08X}:{}",
++                                 caddr, cw.size(), cirqs, sh.irq_compare, w);
++                    }
++                    if (chain_credit) {
++                        irqs += cirqs;
++                    }
++                }
++                // The trigger replaces the running list (PicaCore resets its cursor to the
++                // chained one): the words after it never run.
++                if (exact_irq) {
++                    stop = true;
++                }
++            }
++        }
++    };
++    u32 i = 0;
++    while (i + 1 < n && !stop) {
++        if (i % 2 != 0) {
++            i++;
++            continue;
++        }
++        const u32 value = in[i];
++        const u32 header = in[i + 1];
++        const u32 id = header & 0xFFFF;
++        const u32 mask = (header >> 16) & 0xF;
++        const u32 extra = (header >> 20) & 0xFF;
++        const bool group = (header >> 31) != 0;
++        on_write(id, value, mask);
++        for (u32 k = 0; k < extra && i + 2 + k < n; k++) {
++            on_write(group ? id + 1 + k : id, in[i + 2 + k], mask);
++        }
++        i += 2 + extra;
++    }
++    words.resize(n);
++    std::memcpy(words.data(), in, n * sizeof(u32));
++    if (top) {
++        TakeSnapshot(copy, local);
++    }
++    return copy;
++}
++
++// Merges the draws' intervals and copies them from guest memory (valid now: the guest has not
++// had the list's interrupt yet).
++void GPU::TakeSnapshot(CmdListCopy& copy, DrawRanges& ranges) {
++    auto& iv = ranges.intervals;
++    if (iv.empty()) {
++        return;
++    }
++    std::sort(iv.begin(), iv.end());
++    std::vector<std::pair<PAddr, u32>> merged;
++    for (const auto& [a, s] : iv) {
++        if (!merged.empty() &&
++            static_cast<u64>(a) <= static_cast<u64>(merged.back().first) + merged.back().second) {
++            const u64 end = std::max<u64>(static_cast<u64>(merged.back().first) + merged.back().second,
++                                          static_cast<u64>(a) + s);
++            merged.back().second = static_cast<u32>(end - merged.back().first);
++        } else {
++            merged.emplace_back(a, s);
++        }
++    }
++    copy.data.ranges.reserve(merged.size());
++    for (const auto& [a, s] : merged) {
++        const auto [src, avail] = impl->memory.GetPhysicalSpan(a);
++        if (!src || avail == 0) {
++            continue;
++        }
++        const u32 n = static_cast<u32>(std::min<std::size_t>(s, avail));
++        GammaSnapshot::Range r{a, n, {}};
++        r.bytes.resize(n);
++        std::memcpy(r.bytes.data(), src, n);
++        copy.data.ranges.push_back(std::move(r));
++    }
++}
++
++// The chained copy lookup the PICA core calls from a list's command buffer trigger (worker).
++const u32* GPU::ChainedCopyFor(PAddr addr, u32& size) const {
++    const CmdListCopy* cur = impl->cmd_copy;
++    if (!cur) {
++        return nullptr;
++    }
++    // Mode 3: a chained list the submit-time replay did not copy is never read from guest
++    // memory. The game already has the list's interrupt and reuses its buffers (Kirby DMAs
++    // the next pass's lists into the same VRAM ring right after submitting): the worker then
++    // ran overwritten lists, looped through a ring of 0x60-byte lists tens of thousands of
++    // times and raised interrupts the game never asked for. An empty list ends the chain
++    // where the replay ended it instead.
++    static const bool live_chains = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_live_chains", v);
++        return v[0] != '0'; // default: a chain without a copy is read from guest memory
++    }();
++    static constexpr u32 kEmpty[2] = {0, 0};
++    // Depth-first over the copies of this submit (no allocation: this runs at every chain
++    // trigger): the chained list the worker reaches is the one whose address matches.
++    struct Walk {
++        static const u32* Find(const CmdListCopy& c, PAddr addr, u32& size) {
++            for (const auto& ch : c.chained) {
++                if (ch.addr == addr && ch.size == size && !ch.words.empty()) {
++                    size = static_cast<u32>(ch.words.size() * sizeof(u32));
++                    return ch.words.data();
++                }
++                if (const u32* w = Find(ch, addr, size)) {
++                    return w;
++                }
++            }
++            return nullptr;
++        }
++    };
++    if (const u32* w = Walk::Find(*cur, addr, size)) {
++        return w;
++    }
++    if (live_chains || !async || !async->eager) {
++        return nullptr;
++    }
++    if (GxLogOn()) {
++        LOG_INFO(HW_GPU, "gx worker chain {:08X}/{:X} has no copy: chain ends here", addr, size);
++    }
++    size = 0;
++    return kEmpty;
++}
++
++// The worker runs a list from its copy only when the registers still name that list (a list
++// or a GSP command can set the command buffer registers behind the shadow's back); otherwise
++// it reads guest memory as the synchronous path does.
++const u32* GPU::CopyFor(PAddr addr, u32& size) const {
++    if (!impl->cmd_copy || impl->cmd_copy->words.empty()) {
++        return nullptr;
++    }
++    if (impl->cmd_copy->addr != addr || impl->cmd_copy->size != size) {
++        static std::atomic<u32> mismatches{0};
++        if (mismatches.fetch_add(1) < 8) {
++            LOG_WARNING(HW_GPU, "async GPU: list copy {:08X}/{} does not match registers {:08X}/{}",
++                        impl->cmd_copy->addr, impl->cmd_copy->size, addr, size);
++        }
++        return nullptr;
++    }
++    size = static_cast<u32>(impl->cmd_copy->words.size() * sizeof(u32));
++    return impl->cmd_copy->words.data();
++}
++
++void GPU::SyncShadow() {
++    if (async && async->eager) {
++        *async->shadow = impl->pica.regs;
++    }
++}
++
++bool GPU::AsyncPending() const {
++}
++
+ MICROPROFILE_DEFINE(GPU_DisplayTransfer, "GPU", "DisplayTransfer", MP_RGB(100, 100, 255));
+ MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(100, 255, 100));
+ 
+@@ -112,9 +761,59 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
+ 
+     // Bind the rasterizer to the PICA GPU
+     impl->pica.BindRasterizer(impl->rasterizer);
++
++    // persist.gammaos.azahar_nano.async_gpu: 0 off, 1 lists only, 2 every GSP write and command
++    // queued, 3 = 2 with the interrupts raised at submit. Unset: 3 on the Mali devices (the RG DS
++    // family), off elsewhere until those devices are regressed with it. Mode 3 is what took Kirby:
++    // Planet Robobot from 46 to 52 fps on the RG DS; the vertex and index snapshot taken at submit,
++    // the exact interrupt credits and the bounded chain reads made it safe for the other titles
++    // (3D Land, Mario Kart 7 clean on build 76). Per game: the frontend publishes the override
++    // value as sys.gammaos.azahar_nano.async_gpu (GammaGameProp), the persist prop is the fallback.
++    const int mode = AsyncModeFromProps();
++    if (mode != 0) {
++        async = std::make_unique<Async>();
++        async->mode = mode;
++        async->eager = async->mode >= 3;
++        async->shadow = std::make_unique<Pica::PicaCore::Regs>();
++        std::memset(async->shadow.get(), 0, sizeof(Pica::PicaCore::Regs));
++        async->shadow_internal = std::make_unique<Pica::RegsInternal>();
++        std::memset(async->shadow_internal.get(), 0, sizeof(Pica::RegsInternal));
++        async->thread = std::thread([a = async.get()] { a->Run(); });
++        s_async_gpu.store(this, std::memory_order_release);
++        impl->pica.SetChainedCopyLookup(
++            [this](PAddr a, u32& sz) { return ChainedCopyFor(a, sz); });
++        LOG_INFO(HW_GPU, "async GPU mode {}: {} on a worker thread{}", async->mode,
++                 async->mode >= 2 ? "GPU register writes and commands" : "command lists",
++                 async->eager ? ", interrupts raised at submit" : "");
++    }
+ }
+ 
+-GPU::~GPU() = default;
++/// The async GPU mode the properties ask for: 0 to 3 when set, else 3 on the Mali devices and 0
++/// elsewhere.
++int GPU::AsyncModeFromProps() {
++    if (Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::Vulkan) {
++        return 0;
++    }
++    char v[PROP_VALUE_MAX] = {};
++    GammaGameProp::Get("async_gpu", v);
++    if (v[0] >= '0' && v[0] <= '3') {
++        return v[0] - '0';
++    }
++    return Common::GammaOS::IsMaliDevice() ? 3 : 0;
++}
++
++GPU::~GPU() {
++    if (async) {
++        GPU* expected = this;
++        s_async_gpu.compare_exchange_strong(expected, nullptr);
++        {
++            std::scoped_lock lock{async->mutex};
++            async->stop = true;
++        }
++        async->work_cv.notify_all();
++        async->thread.join();
++    }
++}
+ 
+ constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
+                                         ErrorSummary::InvalidArgument,
+@@ -158,15 +857,49 @@ std::optional<PAddr> GPU::VirtualToPhysicalAddress(VAddr addr, u32 size) {
+ }
+ 
+ void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
+-    impl->signal_interrupt = handler;
+-    impl->pica.SetInterruptHandler(handler);
++    if (async) {
++        // Interrupts raised on the worker wait for the emulation thread (kernel objects and
++        // core timing live there).
++        async->deliver = handler;
++        Async* a = async.get();
++        impl->signal_interrupt = [this, a, handler](Service::GSP::InterruptId id, u64 delay) {
++            if (t_gpu_worker) {
++                if (id == Service::GSP::InterruptId::P3D) {
++                    t_worker_p3d++;
++                }
++                if (a->eager) {
++                    auto& c = a->credit[static_cast<std::size_t>(id)];
++                    int have = c.load(std::memory_order_acquire);
++                    while (have > 0) {
++                        if (c.compare_exchange_weak(have, have - 1, std::memory_order_acq_rel)) {
++                            return; // raised already, when the guest submitted the work
++                        }
++                    }
++                }
++                if (a->eager && GxLogOn()) {
++                    LOG_INFO(HW_GPU, "gx worker interrupt {} without credit (pending {})",
++                             static_cast<int>(id), a->pending.load());
++                }
++                std::scoped_lock lock{a->interrupt_mutex};
++                a->interrupts.emplace_back(id, delay);
++                a->interrupt_count.fetch_add(1, std::memory_order_release);
++            } else {
++                handler(id, delay);
++            }
++        };
++    } else {
++        impl->signal_interrupt = handler;
++    }
++    impl->pica.SetInterruptHandler(impl->signal_interrupt);
+ }
+ 
+ void GPU::FlushRegion(PAddr addr, u32 size) {
++    AsyncDrain();
+     impl->rasterizer->FlushRegion(addr, size);
+ }
+ 
+ void GPU::InvalidateRegion(PAddr addr, u32 size) {
++    AsyncDrain();
+     impl->rasterizer->InvalidateRegion(addr, size);
+ }
+ 
+@@ -175,9 +908,21 @@ void GPU::RegisterVBlank() {
+         "GPU::VBlankCallback",
+         [this](uintptr_t user_data, s64 cycles_late) { VBlankCallback(user_data, cycles_late); });
+     impl->Timing().ScheduleEvent(FRAME_TICKS, impl->vblank_event);
++    // Async GPU mode 3: the interrupt of queued work, raised a little after the guest's call.
++    impl->eager_event = impl->Timing().RegisterEvent(
++        "GPU::EagerInterrupt", [this](uintptr_t user_data, s64) {
++            impl->signal_interrupt(static_cast<Service::GSP::InterruptId>(user_data), 0);
++        });
+ }
+ 
+ void GPU::ResetForLoad() {
++    AsyncDrain();
++    if (async) {
++        for (auto& c : async->credit) {
++            c.store(0, std::memory_order_relaxed);
++        }
++    }
++    SyncShadow();
+     // The emulated system around the GPU was rebuilt: its vblank event goes on the new timing
+     // (the loaded state then replaces the event queue), every cached surface is dropped
+     // without a flush (the loaded memory replaces what it holds), and the state the PICA core
+@@ -187,11 +932,183 @@ void GPU::ResetForLoad() {
+     impl->pica.ResetForLoad();
+ }
+ void GPU::ClearAll(bool flush) {
++    AsyncDrain();
+     impl->rasterizer->ClearAll(flush);
+ }
+ 
+ Result GPU::Execute(const Service::GSP::Command& command) {
+     using Service::GSP::CommandId;
++
++    // Async GPU: a command list goes to the worker (its registers are written there, in
++    // order); in mode 2 the fills and transfers go the same way, so the queue keeps the GSP
++    // order. Every other command touches GPU state here and waits for the worker first.
++    if (async && command.id == CommandId::SubmitCmdList) {
++        const auto& params = command.submit_gpu_cmdlist;
++        const u32 paddr = VirtualToPhysicalAddress(params.address, params.size).value_or(0);
++        const u32 size = params.size;
++        CmdListCopy copy{};
++        if (async->eager) {
++            auto& sh = async->shadow->internal.pipeline.command_buffer;
++            sh.addr[0].Assign(paddr >> 3);
++            sh.size[0].Assign(size >> 3);
++            u32 irqs = 0;
++            copy = CopyCmdList(paddr, size, irqs);
++            EagerSignal(Service::GSP::InterruptId::P3D, irqs);
++            if (GxLogOn()) {
++                if (copy.words.size() <= 16) {
++                    std::string w;
++                    for (u32 x : copy.words) {
++                        w += fmt::format(" {:08X}", x);
++                    }
++                    LOG_INFO(HW_GPU, "gx list words:{}", w);
++                }
++                LOG_INFO(HW_GPU, "gx list {:08X} size {:X} irqs {} credits P3D {} PPF {} PSC {}/{} DMA {} queued {}",
++                         paddr, size, irqs,
++                         async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::P3D)].load(),
++                         async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::PPF)].load(),
++                         async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::PSC0)].load(),
++                         async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::PSC1)].load(),
++                         async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::DMA)].load(),
++                         async->pending.load());
++            }
++        }
++        auto held = std::make_shared<CmdListCopy>(std::move(copy));
++        async->Enqueue([this, paddr, size, held] {
++            auto& cmdbuffer = impl->pica.regs.internal.pipeline.command_buffer;
++            cmdbuffer.addr[0].Assign(paddr >> 3);
++            cmdbuffer.size[0].Assign(size >> 3);
++            cmdbuffer.trigger[0] = 1;
++            impl->cmd_copy = held.get();
++            GammaSnapshot::t_active = &held->data;
++            GammaSnapshot::t_owner = held;
++            SubmitCmdList(0);
++            GammaSnapshot::t_active = nullptr;
++            GammaSnapshot::t_owner.reset();
++            impl->cmd_copy = nullptr;
++        });
++        return ResultSuccess;
++    }
++    // Diagnostics: persist.gammaos.azahar_nano.async_gpu_flush=0 makes CacheFlush wait for the
++    // worker again, async_gpu_dma=0 runs RequestDma on the emulation thread after a wait.
++    // The drain at CacheFlush is load bearing with interrupts raised at submit (Kirby crawls at
++    // 1 fps or the worker runs garbage lists without it): async_gpu_flush=1 removes it, for tests.
++    static const bool flush_free = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_flush", v);
++        return v[0] == '1';
++    }();
++    // A queued DMA (async_gpu_dma=1) breaks the submit-time snapshot: a list submitted after
++    // the DMA has its vertex data copied before the DMA ran (3D Land: wild index buffers). The
++    // DMA runs on the emulation thread after a drain unless that switch is set.
++    static const bool dma_queued = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_dma", v);
++        return v[0] == '1';
++    }();
++    // Diagnostics (async_gpu_log=1): what the guest flushes and what the queued GPU work
++    // writes, to find what the CPU reads back after a CacheFlush.
++    if (GxLogOn() && AsyncQueued()) {
++        {
++            switch (command.id) {
++            case CommandId::CacheFlush: {
++                const auto& r = command.cache_flush.regions;
++                LOG_INFO(HW_GPU, "gx flush {:08X}/{:X} {:08X}/{:X} {:08X}/{:X}",
++                         VirtualToPhysicalAddress(r[0].address, 1).value_or(0), r[0].size,
++                         VirtualToPhysicalAddress(r[1].address, 1).value_or(0), r[1].size,
++                         VirtualToPhysicalAddress(r[2].address, 1).value_or(0), r[2].size);
++                break;
++            }
++            case CommandId::MemoryFill:
++                LOG_INFO(HW_GPU, "gx fill {:08X}-{:08X} {:08X}-{:08X}",
++                         VirtualToPhysicalAddress(command.memory_fill.start1, 1).value_or(0),
++                         VirtualToPhysicalAddress(command.memory_fill.end1, 1).value_or(0),
++                         VirtualToPhysicalAddress(command.memory_fill.start2, 1).value_or(0),
++                         VirtualToPhysicalAddress(command.memory_fill.end2, 1).value_or(0));
++                break;
++            case CommandId::DisplayTransfer:
++                LOG_INFO(HW_GPU, "gx transfer {:08X} -> {:08X} out {:X}",
++                         VirtualToPhysicalAddress(command.display_transfer.in_buffer_address, 1).value_or(0),
++                         VirtualToPhysicalAddress(command.display_transfer.out_buffer_address, 1).value_or(0),
++                         command.display_transfer.out_buffer_size);
++                break;
++            case CommandId::TextureCopy:
++                LOG_INFO(HW_GPU, "gx texcopy {:08X} -> {:08X} size {:X}",
++                         VirtualToPhysicalAddress(command.texture_copy.in_buffer_address, 1).value_or(0),
++                         VirtualToPhysicalAddress(command.texture_copy.out_buffer_address, 1).value_or(0),
++                         command.texture_copy.size);
++                break;
++            case CommandId::RequestDma:
++                LOG_INFO(HW_GPU, "gx dma {:08X} -> {:08X} size {:X}",
++                         VirtualToPhysicalAddress(command.dma_request.source_address, 1).value_or(0),
++                         VirtualToPhysicalAddress(command.dma_request.dest_address, 1).value_or(0),
++                         command.dma_request.size);
++                break;
++            case CommandId::SubmitCmdList:
++                LOG_INFO(HW_GPU, "gx list {:08X} size {:X}",
++                         VirtualToPhysicalAddress(command.submit_gpu_cmdlist.address, 1).value_or(0),
++                         command.submit_gpu_cmdlist.size);
++                break;
++            default:
++                break;
++            }
++        }
++    }
++    if (AsyncQueued() && command.id == CommandId::CacheFlush && flush_free) {
++        return ResultSuccess; // nothing to do, and nothing to wait for
++    }
++    // persist.gammaos.azahar_nano.async_gpu_flush_lag=N: CacheFlush lets N jobs stay in flight
++    // instead of waiting for the whole queue (0 = wait for everything, the safe default).
++    static const int flush_lag = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.async_gpu_flush_lag", v);
++        return v[0] ? atoi(v) : 0;
++    }();
++    if (AsyncQueued() && command.id == CommandId::CacheFlush && flush_lag > 0) {
++        if (async->pending.load(std::memory_order_acquire) > flush_lag) {
++            async->WaitPendingAtMost(flush_lag);
++        }
++        async->Deliver();
++        return ResultSuccess;
++    }
++    if (AsyncQueued() &&
++        (command.id == CommandId::MemoryFill || command.id == CommandId::DisplayTransfer ||
++         command.id == CommandId::TextureCopy ||
++         (command.id == CommandId::RequestDma && async->eager && dma_queued))) {
++        if (async->eager) {
++            if (command.id == CommandId::MemoryFill) {
++                const auto& params = command.memory_fill;
++                const bool both = params.start1 != 0 && params.start2 != 0;
++                if (params.start1 != 0 && !both) {
++                    EagerSignal(Service::GSP::InterruptId::PSC0);
++                }
++                if (params.start2 != 0) {
++                    EagerSignal(both ? Service::GSP::InterruptId::PSC0
++                                     : Service::GSP::InterruptId::PSC1);
++                }
++            } else if (command.id == CommandId::RequestDma) {
++                // The copy runs in queue order on the worker (its destination is GPU memory
++                // a queued list may read or write); the guest gets the interrupt now.
++                EagerSignal(Service::GSP::InterruptId::DMA);
++            } else {
++                EagerSignal(Service::GSP::InterruptId::PPF);
++            }
++        }
++        // The DMA copies through the requesting process's address space: taken here, the
++        // kernel's current process is the emulation thread's to read.
++        std::shared_ptr<Kernel::Process> process;
++        if (command.id == CommandId::RequestDma) {
++            process = impl->system.Kernel().GetCurrentProcess();
++        }
++        async->Enqueue([this, command, process] { (void)ExecuteCommand(command, process); });
++        return ResultSuccess;
++    }
++    AsyncDrain();
++    return ExecuteCommand(command, nullptr);
++}
++
++Result GPU::ExecuteCommand(const Service::GSP::Command& command,
++                         std::shared_ptr<Kernel::Process> dma_process) {
++    using Service::GSP::CommandId;
+     auto& regs = impl->pica.regs;
+     Result result = ResultSuccess;
+ 
+@@ -205,7 +1122,8 @@ Result GPU::Execute(const Service::GSP::Command& command) {
+ 
+         // TODO(Subv): These memory accesses should not go through the application's memory mapping.
+         // They should go through the GSP module's memory mapping.
+-        const auto process = impl->system.Kernel().GetCurrentProcess();
++        const auto process =
++            dma_process ? dma_process : impl->system.Kernel().GetCurrentProcess();
+         impl->memory.CopyBlock(*process, command.dma_request.dest_address,
+                                command.dma_request.source_address, command.dma_request.size);
+ 
+@@ -334,6 +1252,22 @@ Result GPU::Execute(const Service::GSP::Command& command) {
+ }
+ 
+ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
++    if (AsyncQueued()) {
++        // The framebuffer registers change in queue order with the transfers that fill them;
++        // the frame counter stays on the emulation thread.
++        if (screen_id == 0) {
++            MicroProfileFlip();
++            impl->system.perf_stats->EndGameFrame();
++        }
++        async->Enqueue([this, screen_id, info] { SetBufferSwapNow(screen_id, info, false); });
++        return;
++    }
++    AsyncDrain();
++    SetBufferSwapNow(screen_id, info, true);
++}
++
++void GPU::SetBufferSwapNow(u32 screen_id, const Service::GSP::FrameBufferInfo& info,
++                           bool count_frame) {
+     // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
+     // is used only for the top screen in stereoscopic mode and when it is not zero.
+     // Otherwise the left address is used for both eyes.
+@@ -373,17 +1307,114 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
+     }
+ 
+     if (screen_id == 0) {
+-        MicroProfileFlip();
+-        impl->system.perf_stats->EndGameFrame();
++        if (count_frame) {
++            MicroProfileFlip();
++            impl->system.perf_stats->EndGameFrame();
++        }
+     }
+ }
+ 
+ void GPU::SetColorFill(const Pica::ColorFill& fill) {
++    AsyncDrain();
+     impl->pica.regs_lcd.color_fill_top = fill;
+     impl->pica.regs_lcd.color_fill_bottom = fill;
+ }
+ 
+ u32 GPU::ReadReg(VAddr addr) {
++    AsyncDrain();
++    const u32 v = ReadRegNow(addr);
++    if (GxLogOn()) {
++        LOG_INFO(HW_GPU, "gx readreg {:08X} = {:08X}", addr, v);
++    }
++    return v;
++}
++
++void GPU::WriteRegMasked(VAddr addr, u32 value, u32 mask) {
++    if (AsyncQueued()) {
++        CmdListCopy copy{};
++        if (async->eager && (addr & 0xFFFFF000) != VADDR_LCD) {
++            // The shadow only sees GSP writes (a list may have changed the register since), so
++            // it decides the interrupt and the copy; the read-modify-write itself runs on the
++            // worker, in order, against the real register.
++            const u32 index = (addr - VADDR_GPU) / sizeof(u32);
++            if (index < Pica::PicaCore::Regs::NUM_REGS) {
++                const u32 eff = (async->shadow->reg_array[index] & ~mask) | (value & mask);
++                copy = EagerRegWrite(index, eff);
++            }
++        }
++        auto held = std::make_shared<CmdListCopy>(std::move(copy));
++        async->Enqueue([this, addr, value, mask, held] {
++            impl->cmd_copy = held.get();
++            GammaSnapshot::t_active = &held->data;
++            GammaSnapshot::t_owner = held;
++            WriteRegNow(addr, (ReadRegNow(addr) & ~mask) | (value & mask));
++            GammaSnapshot::t_active = nullptr;
++            GammaSnapshot::t_owner.reset();
++            impl->cmd_copy = nullptr;
++        });
++        return;
++    }
++    WriteReg(addr, (ReadReg(addr) & ~mask) | (value & mask));
++}
++
++// Mode 3, emulation thread: records a GSP register write in the shadow and, for a trigger
++// register, raises the interrupt now and copies the list it starts.
++GPU::CmdListCopy GPU::EagerRegWrite(u32 index, u32 data) {
++    const bool gx_log_regs = GxLogOn();
++    auto& sh = *async->shadow;
++    sh.reg_array[index] = data;
++    CmdListCopy copy{};
++    switch (index) {
++    case GPU_REG_INDEX(memory_fill_config[0].trigger):
++    case GPU_REG_INDEX(memory_fill_config[1].trigger): {
++        const u32 i = index == GPU_REG_INDEX(memory_fill_config[0].trigger) ? 0 : 1;
++        if ((data & 1) && sh.memory_fill_config[i].GetStartAddress() != 0) {
++            EagerSignal(i == 0 ? Service::GSP::InterruptId::PSC0 : Service::GSP::InterruptId::PSC1);
++            static u32 logged = 0;
++            if (gx_log_regs && logged++ < 100000) {
++                LOG_INFO(HW_GPU, "gx reg fill{} {:08X}-{:08X}", i,
++                         sh.memory_fill_config[i].GetStartAddress(),
++                         sh.memory_fill_config[i].GetEndAddress());
++            }
++        }
++        break;
++    }
++    case GPU_REG_INDEX(display_transfer_config.trigger):
++        if (data & 1) {
++            EagerSignal(Service::GSP::InterruptId::PPF);
++            static u32 logged = 0;
++            if (gx_log_regs && logged++ < 100000) {
++                const auto& dt = sh.display_transfer_config;
++                LOG_INFO(HW_GPU, "gx reg transfer {:08X} -> {:08X} {}x{} copy {} size {:X}",
++                         dt.GetPhysicalInputAddress(), dt.GetPhysicalOutputAddress(),
++                         dt.output_width.Value(), dt.output_height.Value(),
++                         dt.is_texture_copy.Value(), dt.texture_copy.size);
++            }
++        }
++        break;
++    case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
++    case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[1]): {
++        const u32 i = index == GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]) ? 0 : 1;
++        if (data != 0) {
++            const auto& cb = sh.internal.pipeline.command_buffer;
++            u32 irqs = 0;
++            copy = CopyCmdList(cb.GetPhysicalAddress(i), cb.GetSize(i), irqs);
++            EagerSignal(Service::GSP::InterruptId::P3D, irqs);
++            static u32 logged = 0;
++            if (gx_log_regs && logged++ < 100000) {
++                LOG_INFO(HW_GPU, "gx reg list {:08X} size {:X} irqs {}", cb.GetPhysicalAddress(i),
++                         cb.GetSize(i), irqs);
++            }
++        }
++        break;
++    }
++    default:
++        break;
++    }
++    return copy;
++}
++
++u32 GPU::ReadRegNow(VAddr addr) {
+     switch (addr & 0xFFFFF000) {
+     case VADDR_LCD: {
+         const u32 offset = addr - VADDR_LCD;
+@@ -406,6 +1437,36 @@ u32 GPU::ReadReg(VAddr addr) {
+ }
+ 
+ void GPU::WriteReg(VAddr addr, u32 data) {
++    const bool gx_log_regs = GxLogOn();
++    if (gx_log_regs) {
++        LOG_INFO(HW_GPU, "gx writereg {:08X} = {:08X}", addr, data);
++    }
++    if (AsyncQueued()) {
++        if (async->eager && (addr & 0xFFFFF000) != VADDR_LCD) {
++            const u32 index = (addr - VADDR_GPU) / sizeof(u32);
++            if (index < Pica::PicaCore::Regs::NUM_REGS) {
++                CmdListCopy copy = EagerRegWrite(index, data);
++                auto held = std::make_shared<CmdListCopy>(std::move(copy));
++                async->Enqueue([this, addr, data, held] {
++                    impl->cmd_copy = held.get();
++                    GammaSnapshot::t_active = &held->data;
++                    GammaSnapshot::t_owner = held;
++                    WriteRegNow(addr, data);
++                    GammaSnapshot::t_active = nullptr;
++                    GammaSnapshot::t_owner.reset();
++                    impl->cmd_copy = nullptr;
++                });
++                return;
++            }
++        }
++        async->Enqueue([this, addr, data] { WriteRegNow(addr, data); });
++        return;
++    }
++    AsyncDrain();
++    WriteRegNow(addr, data);
++}
++
++void GPU::WriteRegNow(VAddr addr, u32 data) {
+     switch (addr & 0xFFFFF000) {
+     case VADDR_LCD: {
+         const u32 offset = addr - VADDR_LCD;
+@@ -436,10 +1497,18 @@ void GPU::WriteReg(VAddr addr, u32 data) {
+             MemoryTransfer();
+             break;
+         case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
+-            SubmitCmdList(0);
++            if (async && !t_gpu_worker) {
++                async->Enqueue([this] { SubmitCmdList(0); });
++            } else {
++                SubmitCmdList(0);
++            }
+             break;
+         case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[1]):
+-            SubmitCmdList(1);
++            if (async && !t_gpu_worker) {
++                async->Enqueue([this] { SubmitCmdList(1); });
++            } else {
++                SubmitCmdList(1);
++            }
+             break;
+         default:
+             break;
+@@ -474,6 +1543,7 @@ void GPU::SetFreeCam(const std::array<f32, 16>& matrix, bool skip_2d) {
+ #endif
+ 
+ void GPU::ApplyPerProgramSettings(u64 program_ID) {
++    AsyncDrain();
+     auto hack = Common::Hacks::hack_manager.GetHack(
+         Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
+     bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
+@@ -504,7 +1574,7 @@ void GPU::SubmitCmdList(u32 index) {
+ 
+     // Forward command list processing to the PICA core.
+     const PAddr addr = config.GetPhysicalAddress(index);
+-    const u32 size = config.GetSize(index);
++    u32 size = config.GetSize(index);
+ 
+     // Do not process the list if the memory range is not sane.
+     auto& memory = impl->system.Memory();
+@@ -516,8 +1586,14 @@ void GPU::SubmitCmdList(u32 index) {
+         return;
+     }
+ 
+-    impl->pica.ProcessCmdList(addr, size);
++    const u32* words = CopyFor(addr, size); // the copy's length when one applies
++    const u32 raised_before = t_worker_p3d;
++    impl->pica.ProcessCmdList(addr, size, words);
+     config.trigger[index] = 0;
++    if (t_gpu_worker && GxLogOn()) {
++        LOG_INFO(HW_GPU, "gx worker list {:08X} size {:X} raised {} copy {}", addr, size,
++                 t_worker_p3d - raised_before, words != nullptr);
++    }
+ }
+ 
+ void GPU::MemoryFill(u32 index, u32 intr_index) {
+@@ -589,11 +1665,12 @@ void GPU::MemoryTransfer() {
+     }
+ 
+     // Complete transfer.
+-    config.trigger.Assign(0);
+     impl->signal_interrupt(Service::GSP::InterruptId::PPF, delay);
+ }
+ 
+ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
++    // The frame's command lists must be done before it is presented.
++    AsyncDrain();
+     // Signal to GSP that GPU interrupt has occurred
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
+@@ -606,6 +1683,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+ }
+ 
+ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
++    AsyncDrain();
+     // Reset the renderer (this will destroy OpenGL resources)
+     impl->renderer.reset();
+ 
+@@ -645,6 +1723,7 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
+ }
+ 
+ void GPU::ReleaseRenderer() {
++    AsyncDrain();
+     // Just reset the renderer to release OpenGL resources
+     // Don't null out rasterizer pointer as it will become dangling
+     impl->renderer.reset();
+@@ -654,9 +1733,11 @@ void GPU::ReleaseRenderer() {
+ 
+ template <class Archive>
+ void GPU::serialize(Archive& ar, const u32 file_version) {
++    AsyncDrain();
+     ar & impl->pica;
+     if (Archive::is_loading::value) {
+         right_eye_disabler->Reset();
++        SyncShadow();
+     }
+ }
+ 
+diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
+index 090dd1a..468e062 100644
+--- a/src/video_core/gpu.h
++++ b/src/video_core/gpu.h
+@@ -14,6 +14,7 @@
+ 
+ #include "core/hle/result.h"
+ #include "core/hle/service/gsp/gsp_interrupt.h"
++#include "video_core/gammaos_snapshot.h"
+ 
+ namespace Service::GSP {
+ struct Command;
+@@ -35,8 +36,17 @@ namespace Frontend {
+ class EmuWindow;
+ }
+ 
++namespace Kernel {
++class Process;
++}
++
+ namespace VideoCore {
+ 
++/// GammaOS async GPU: waits for the GPU worker before a CPU-side access to GPU state (the
++/// rasterizer's flush/invalidate entry points call it). No-op when async GPU is off or when
++/// called on the worker itself.
++void AsyncGpuDrain();
++
+ /// Measured on hardware to be 2240568 timer cycles or 4481136 ARM11 cycles
+ constexpr u64 FRAME_TICKS = 4481136ull;
+ 
+@@ -53,6 +63,8 @@ public:
+                  Frontend::EmuWindow* secondary_window);
+     ~GPU();
+ 
++    static int AsyncModeFromProps();
++
+     /// Sets the function to call for signalling GSP interrupts.
+     void SetInterruptHandler(Service::GSP::InterruptHandler handler);
+ 
+@@ -84,6 +96,10 @@ public:
+     /// Writes the provided value to the GPU virtual address.
+     void WriteReg(VAddr addr, u32 data);
+ 
++    /// GammaOS: writes the mask bits of value to the register (WriteHWRegsWithMask), as one
++    /// read-modify-write in the GPU's own order.
++    void WriteRegMasked(VAddr addr, u32 value, u32 mask);
++
+     /// Returns a mutable reference to the renderer.
+     [[nodiscard]] VideoCore::RendererBase& Renderer();
+ 
+@@ -115,7 +131,51 @@ public:
+     /// Releases the renderer (for GL context destroy in libretro)
+     void ReleaseRenderer();
+ 
++    /// GammaOS async GPU (persist.gammaos.azahar_nano.async_gpu): command lists are processed
++    /// on a worker thread while the emulated CPU runs on. Everything else that touches GPU
++    /// state first waits for the worker (AsyncDrain), and the interrupts the worker raises are
++    /// delivered on the emulation thread (AsyncPoll, AsyncDrain).
++    /// Waits until the worker is idle, then delivers its interrupts. No-op on the worker.
++    void AsyncDrain(void* site = nullptr);
++    /// Delivers the interrupts of command lists the worker has finished, without waiting.
++    void AsyncPoll();
++    /// Waits until the worker finished one more job (mode 2) or ran dry, then delivers its
++    /// interrupts: for the run loop with every emulated thread waiting. True when it delivered
++    /// an interrupt (a thread may be ready now: the emulated clock should not skip ahead).
++    bool AsyncWaitProgress();
++    /// True while command lists are queued or being processed.
++    bool AsyncPending() const;
++    /// Mode 2 and called from the emulation thread: register writes and commands are queued.
++    bool AsyncQueued() const;
++
+ private:
++    void EagerSignal(Service::GSP::InterruptId id, u32 count = 1);
++    struct CmdListCopy {
++        PAddr addr;
++        u32 size;
++        std::vector<u32> words;
++        // Lists this one starts (command buffer trigger inside the list), copied as well.
++        std::vector<CmdListCopy> chained;
++        // The vertex and index data every draw of this list (and its chains) reads, as it was
++        // at submit (top-level copy only).
++        GammaSnapshot::Snapshot data;
++    };
++    struct DrawRanges;
++    CmdListCopy CopyCmdList(PAddr addr, u32 size, u32& irqs, u32 depth = 0,
++                            DrawRanges* ranges = nullptr, u32* cb_parent = nullptr,
++                            std::vector<PAddr>* visited = nullptr);
++    void TakeSnapshot(CmdListCopy& copy, DrawRanges& ranges);
++    const u32* CopyFor(PAddr addr, u32& size) const;
++    const u32* ChainedCopyFor(PAddr addr, u32& size) const;
++    CmdListCopy EagerRegWrite(u32 index, u32 data);
++    void SyncShadow();
++    Result ExecuteCommand(const Service::GSP::Command& command,
++                        std::shared_ptr<Kernel::Process> dma_process);
++    void SetBufferSwapNow(u32 screen_id, const Service::GSP::FrameBufferInfo& info,
++                          bool count_frame);
++    u32 ReadRegNow(VAddr addr);
++    void WriteRegNow(VAddr addr, u32 data);
++
+     void SubmitCmdList(u32 index);
+ 
+     // Interrupt index must be 0 or 1 to signal the relative PSC interrupt.
+@@ -132,6 +192,8 @@ private:
+     void serialize(Archive& ar, const u32 file_version);
+ 
+     std::unique_ptr<RightEyeDisabler> right_eye_disabler;
++    struct Async;
++    std::unique_ptr<Async> async;
+ 
+ private:
+     friend class RightEyeDisabler;
+diff --git a/src/video_core/gpu_impl.h b/src/video_core/gpu_impl.h
+index ba616da..3963f24 100644
+--- a/src/video_core/gpu_impl.h
++++ b/src/video_core/gpu_impl.h
+@@ -33,7 +33,10 @@ struct GPU::Impl {
+     RasterizerInterface* rasterizer;
+     std::unique_ptr<SwRenderer::SwBlitter> sw_blitter;
+     Core::TimingEventType* vblank_event;
++    Core::TimingEventType* eager_event = nullptr;
+     Service::GSP::InterruptHandler signal_interrupt;
++    /// GammaOS async GPU mode 3: the copy of the command list the worker's current job runs.
++    const GPU::CmdListCopy* cmd_copy = nullptr;
+ 
+     explicit Impl(Core::System& system, Frontend::EmuWindow& emu_window,
+                   Frontend::EmuWindow* secondary_window)
+diff --git a/src/video_core/pica/dirty_regs.h b/src/video_core/pica/dirty_regs.h
+index 0f38353..e388173 100644
+--- a/src/video_core/pica/dirty_regs.h
++++ b/src/video_core/pica/dirty_regs.h
+@@ -50,6 +50,23 @@ union DirtyRegs {
+     void SetAllDirty() {
+         qwords.fill(UINT64_MAX);
+     }
++    /// GammaOS: any register in [first, last] written since the last reset.
++    bool AnyInRange(u32 first, u32 last) const {
++        const u32 fw = first >> 6, lw = last >> 6;
++        for (u32 w = fw; w <= lw; w++) {
++            u64 mask = ~0ULL;
++            if (w == fw) {
++                mask &= ~0ULL << (first & 0x3f);
++            }
++            if (w == lw && (last & 0x3f) != 63) {
++                mask &= (1ULL << ((last & 0x3f) + 1)) - 1ULL;
++            }
++            if (qwords[w] & mask) {
++                return true;
++            }
++        }
++        return false;
++    }
+ 
+     void Reset() {
+         qwords.fill(0ULL);
+diff --git a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
+index 60d8f4a..e5a368f 100644
+--- a/src/video_core/pica/pica_core.cpp
++++ b/src/video_core/pica/pica_core.cpp
+@@ -1,9 +1,14 @@
++#include <sys/system_properties.h>
++#include <boost/container/small_vector.hpp>
+ // Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
+ #include "common/arch.h"
++#include <algorithm>
++#include <cstring>
+ #include "common/archives.h"
++#include "common/gammaos_tweak.h"
+ #include "common/microprofile.h"
+ #include "common/scope_exit.h"
+ #include "common/settings.h"
+@@ -254,8 +259,8 @@ static constexpr std::array<u32, 16> ExpandBitsToBytes = {
+  * On the other hand, if PICA debugging is enabled we should avoid optimizations
+  * that would make debugging more complicated.
+  */
+-void PicaCore::ProcessCmdList(PAddr list, u32 size) [[hot]] {
+-    const u8* head = memory.GetPhysicalPointer(list);
++void PicaCore::ProcessCmdList(PAddr list, u32 size, const u32* words) [[hot]] {
++    const u8* head = words ? reinterpret_cast<const u8*>(words) : memory.GetPhysicalPointer(list);
+     cmd_list.Reset(list, head, size);
+ 
+     bool stop_requested = false;
+@@ -611,8 +616,24 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+     case PICA_REG_INDEX(pipeline.command_buffer.trigger[1]): {
+         const u32 index = static_cast<u32>(id - PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
+         const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
+-        const u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
++        u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
++        const u32* copy = chained_copy_lookup ? chained_copy_lookup(addr, size) : nullptr;
+         const u8* head = memory.GetPhysicalPointer(addr);
++        // GammaOS diagnostics (sys.gammaos.azahar_nano.gx_log=1, polled): the chain the worker
++        // follows, to compare with the submit-time replay.
++        {
++            static bool on = false;
++            static u32 polls = 0;
++            if ((polls++ & 0xFF) == 0) {
++                char v[92] = {};
++                __system_property_get("sys.gammaos.azahar_nano.gx_log", v);
++                on = v[0] == '1';
++            }
++            if (on) {
++                LOG_INFO(HW_GPU, "gx worker chain slot {} value {} -> {:08X}/{:X} copy {} (from {:08X} at {})",
++                         index, value, addr, size, copy != nullptr, cmd_list.addr, cmd_list.current_index);
++            }
++        }
+         cmd_list.Reset(addr, head, size);
+         break;
+     }
+diff --git a/src/video_core/pica/pica_core.h b/src/video_core/pica/pica_core.h
+index ffc53f3..94cd7bb 100644
+--- a/src/video_core/pica/pica_core.h
++++ b/src/video_core/pica/pica_core.h
+@@ -127,7 +127,9 @@ public:
+ 
+     void SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt);
+ 
+-    void ProcessCmdList(PAddr list, u32 size);
++    /// GammaOS: words, when given, is a copy of the list made when the guest submitted it
++    /// (the async GPU worker may run it after the guest reused the memory).
++    void ProcessCmdList(PAddr list, u32 size, const u32* words = nullptr);
+ 
+     /// Draws to a render target that are not carried out (VideoCore::RightEyeDisabler).
+     struct SkippedDraws {
+@@ -158,6 +160,14 @@ public:
+ 
+     std::optional<DrawnTarget> FindDrawnTarget(PAddr address) const;
+ 
++    /// GammaOS async GPU: a list that starts another list (command buffer trigger inside a
++    /// list) asks here for a copy of that list made at submit time; size is set to the copied
++    /// length when one is returned.
++    using ChainedCopyLookup = std::function<const u32*(PAddr addr, u32& size)>;
++    void SetChainedCopyLookup(ChainedCopyLookup lookup) {
++        chained_copy_lookup = std::move(lookup);
++    }
++
+ private:
+     void InitializeRegs();
+ 
+@@ -445,6 +455,7 @@ private:
+     GeometryPipeline geometry_pipeline;
+     PrimitiveAssembler primitive_assembler;
+     CommandList cmd_list;
++    ChainedCopyLookup chained_copy_lookup;
+     std::unique_ptr<ShaderEngine> shader_engine;
+ };
+ 
+diff --git a/src/video_core/rasterizer_accelerated.cpp b/src/video_core/rasterizer_accelerated.cpp
+index 20c1ace..de03e6a 100644
+--- a/src/video_core/rasterizer_accelerated.cpp
++++ b/src/video_core/rasterizer_accelerated.cpp
+@@ -8,6 +8,7 @@
+ #include "core/memory.h"
+ #include "video_core/pica/pica_core.h"
+ #include "common/settings.h"
++#include "video_core/gammaos_snapshot.h"
+ #include "video_core/rasterizer_accelerated.h"
+ 
+ namespace VideoCore {
+@@ -100,20 +101,25 @@ RasterizerAccelerated::VertexArrayInfo RasterizerAccelerated::AnalyzeVertexArray
+     if (is_indexed) {
+         const auto& index_info = regs.pipeline.index_array;
+         const PAddr address = vertex_attributes.GetPhysicalBaseAddress() + index_info.offset;
+-        const u8* index_address_8 = memory.GetPhysicalPointer(address);
++        const bool index_u16 = index_info.format != 0;
++        const u32 count = regs.pipeline.num_vertices;
++        const u32 index_size = index_u16 ? 2 : 1;
++        const u32 size = count * index_size;
++        // GammaOS async GPU: the indices as they were when the list was submitted, if snapshotted.
++        const u8* index_address_8 = VideoCore::GammaSnapshot::Find(address, size);
++        if (index_address_8 == nullptr) {
++            const auto [p, avail] = memory.GetPhysicalSpan(address);
++            index_address_8 = (p && avail >= size) ? p : nullptr;
++        }
+         if (index_address_8 == nullptr) {
+             // Mario & Luigi: Superstar Saga sets an invalid base address
+             // for the vertex attributes. Return early if that is the case.
+             return {0, 0, 0};
+         }
+         const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+-        const bool index_u16 = index_info.format != 0;
+ 
+         vertex_min = 0xFFFF;
+         vertex_max = 0;
+-        const u32 count = regs.pipeline.num_vertices;
+-        const u32 index_size = index_u16 ? 2 : 1;
+-        const u32 size = count * index_size;
+         FlushRegion(address, size);
+ 
+         if (index_u16) {
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 7a6058d..4d1afcc 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -512,6 +512,7 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
+     bool prev_applet = curr_disk_cache ? is_applet(curr_disk_cache->GetProgramID()) : false;
+     bool new_applet = is_applet(disk_caches[new_pos]->GetProgramID());
+     curr_disk_cache = disk_caches[new_pos];
++    vs_valid = fs_valid = false;
+ 
+     if (prev_applet) {
+         // If we came from an applet, clean up all other applets
+@@ -706,22 +707,28 @@ ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) {
+ 
+ bool PipelineCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
+                                                 Pica::ShaderSetup& setup,
+-                                                const VertexLayout& layout) {
++                                                const VertexLayout& layout, bool may_reuse) {
++    if (may_reuse && vs_valid) {
++        return true;
++    }
+ 
+     auto res = curr_disk_cache->UseProgrammableVertexShader(regs, setup, layout);
+ 
+     if (res.has_value()) {
+         current_shaders[ProgramType::VS] = (*res).second;
+         shader_hashes[ProgramType::VS] = (*res).first;
++        vs_valid = true;
+         return true;
+     }
+ 
++    vs_valid = false;
+     return false;
+ }
+ 
+ void PipelineCache::UseTrivialVertexShader() {
+     current_shaders[ProgramType::VS] = &trivial_vertex_shader;
+     shader_hashes[ProgramType::VS] = 0;
++    vs_valid = false;
+ }
+ 
+ bool PipelineCache::UseFixedGeometryShader(const Pica::RegsInternal& regs) {
+@@ -743,10 +750,14 @@ void PipelineCache::UseTrivialGeometryShader() {
+ }
+ 
+ void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
+-                                      const Pica::Shader::UserConfig& user) {
++                                      const Pica::Shader::UserConfig& user, bool may_reuse) {
++    if (may_reuse && fs_valid) {
++        return;
++    }
+ 
+     auto res = curr_disk_cache->UseFragmentShader(regs, user);
+ 
++    fs_valid = res.has_value();
+     if (res.has_value()) {
+         current_shaders[ProgramType::FS] = (*res).second;
+         shader_hashes[ProgramType::FS] = (*res).first;
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 742f8d0..a49154a 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -86,7 +86,8 @@ public:
+ 
+     /// Binds a PICA decompiled vertex shader
+     bool UseProgrammableVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+-                                     const VertexLayout& layout);
++                                     const VertexLayout& layout,
++                                     bool may_reuse = false);
+ 
+     /// Binds a passthrough vertex shader
+     void UseTrivialVertexShader();
+@@ -98,7 +99,11 @@ public:
+     void UseTrivialGeometryShader();
+ 
+     /// Binds a fragment shader generated from PICA state
+-    void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user);
++    /// GammaOS: may_reuse = no register the fragment shader config reads changed since the
++    /// previous draw, so the previous shader stands and the config is not rebuilt or hashed.
++    void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
++                           bool may_reuse = false);
++
+     /// GammaOS: shader id of a fragment ubershader variant (never a real config hash).
+     static constexpr u64 UberIdBase = 0x5542455246530000ULL; // "UBERFS"
+     static bool IsUberId(u64 id) {
+@@ -253,6 +258,9 @@ private:
+     std::shared_ptr<ShaderDiskCache> curr_disk_cache{};
+ 
+     std::unordered_set<u64> load_flag_titles;
++    // GammaOS: the current VS / FS came from a lookup on this disk cache (reuse allowed).
++    bool vs_valid = false;
++    bool fs_valid = false;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1236bcc..63c5242 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -25,6 +25,7 @@
+ #include "common/scope_exit.h"
+ #include <cstring>
+ #include "video_core/gpu.h"
++#include "video_core/gammaos_snapshot.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_gammaos_game_prop.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -328,7 +329,7 @@ void RasterizerVulkan::SyncDrawState() {
+     pipeline_info.state.depth_stencil.depth_write_enable.Assign(write_enable);
+ }
+ 
+-void RasterizerVulkan::SetupVertexArray() {
++bool RasterizerVulkan::SetupVertexArray() {
+     const auto [vs_input_index_min, vs_input_index_max, vs_input_size] = vertex_info;
+     auto [array_ptr, array_offset, invalidate] = stream_buffer.Map(vs_input_size, 16);
+ 
+@@ -394,20 +395,52 @@ void RasterizerVulkan::SetupVertexArray() {
+         u32 data_size = loader.byte_count * vertex_num;
+         res_cache.FlushRegion(data_addr, data_size);
+ 
+-        const MemoryRef src_ref = memory.GetPhysicalRef(data_addr);
+-        if (src_ref.GetSize() < data_size) {
++        // GammaOS: the raw span (same pointer and size as a MemoryRef, without its reference
++        // count traffic for every loader of every draw); async GPU mode 3 reads the bytes
++        // snapshotted when the list was submitted.
++        auto [src_raw, src_size] = memory.GetPhysicalSpan(data_addr);
++        const u8* src_span_raw = src_raw;
++        if (const u8* snap = VideoCore::GammaSnapshot::Find(data_addr, data_size)) {
++            src_raw = const_cast<u8*>(snap);
++            src_size = data_size;
++        }
++        if (src_size < data_size) {
+             LOG_ERROR(Render_Vulkan,
+                       "Vertex buffer size {} exceeds available space {} at address {:#016X}",
+-                      data_size, src_ref.GetSize(), data_addr);
++                      data_size, src_size, data_addr);
++            return false; // GammaOS: the draw is skipped instead of reading past the region
+         }
+ 
+-        const u8* src_ptr = src_ref.GetPtr();
++        const u8* src_ptr = src_raw;
+         u8* dst_ptr = array_ptr + buffer_offset;
+ 
+         // Align stride up if required by Vulkan implementation.
+         const u32 aligned_stride =
+             Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+-        if (aligned_stride == loader.byte_count) {
++        // GammaOS deferred copy (asynchronous GPU worker, mode 3): the bytes come from the
++        // submit-time snapshot, which nothing changes any more, and the stream buffer is
++        // coherent, so the copy itself runs on the Vulkan worker thread (which has slack)
++        // ahead of the draw that reads it, instead of on the GPU worker, whose time adds to
++        // the frame almost one to one (the game drains it right after each submit). The
++        // command keeps the snapshot alive. persist.gammaos.azahar_nano.vtx_defer = 1 turns it
++        // on; default off (measured neutral on Kirby: the copies are not the worker's cost).
++        static const bool vtx_defer =
++            Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.vtx_defer", false);
++        if (vtx_defer && src_raw != src_span_raw && stream_buffer.IsCoherent() &&
++            VideoCore::GammaSnapshot::t_owner) {
++            scheduler.Record([keep = VideoCore::GammaSnapshot::t_owner, dst_ptr, src_ptr, data_size,
++                              vertex_num, aligned_stride,
++                              byte_count = static_cast<u32>(loader.byte_count)](vk::CommandBuffer) {
++                if (aligned_stride == byte_count) {
++                    std::memcpy(dst_ptr, src_ptr, data_size);
++                } else {
++                    for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
++                        std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * byte_count,
++                                    byte_count);
++                    }
++                }
++            });
++        } else if (aligned_stride == loader.byte_count) {
+             std::memcpy(dst_ptr, src_ptr, data_size);
+         } else {
+             for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
+@@ -432,6 +465,7 @@ void RasterizerVulkan::SetupVertexArray() {
+ 
+     // Assign the rest of the attributes to the last binding
+     SetupFixedAttribs();
++    return true;
+ }
+ 
+ void RasterizerVulkan::SetupFixedAttribs() {
+@@ -497,8 +531,14 @@ void RasterizerVulkan::SetupFixedAttribs() {
+ 
+ bool RasterizerVulkan::SetupVertexShader() {
+     MICROPROFILE_SCOPE(Vulkan_VS);
+-    return pipeline_cache.UseProgrammableVertexShader(regs, pica.vs_setup,
+-                                                      pipeline_info.state.vertex_layout);
++    // GammaOS: the previous vertex shader stands when no geometry/vertex shader register
++    // (0x200 to 0x2ff: attributes, program and swizzle uploads, configs) changed since the
++    // previous draw.
++    static const bool shader_reuse =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.shader_reuse", false);
++    return pipeline_cache.UseProgrammableVertexShader(
++        regs, pica.vs_setup, pipeline_info.state.vertex_layout,
++        shader_reuse && !pica.dirty_regs.AnyInRange(0x200, 0x2ff));
+ }
+ 
+ bool RasterizerVulkan::SetupGeometryShader() {
+@@ -546,7 +586,9 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
+         // Do not draw anything if the vertex array is invalid.
+         return true;
+     }
+-    SetupVertexArray();
++        if (!SetupVertexArray()) {
++            return true; // skipped: a buffer outside memory
++        }
+ 
+     if (!SetupVertexShader()) {
+         return false;
+@@ -559,8 +601,8 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
+ }
+ 
+ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+-    if (is_indexed) {
+-        SetupIndexArray();
++    if (is_indexed && !SetupIndexArray()) {
++        return true; // skipped: an index buffer outside memory
+     }
+ 
+     static const bool async_small = [] {
+@@ -680,19 +722,50 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+     return true;
+ }
+ 
+-void RasterizerVulkan::SetupIndexArray() {
++bool RasterizerVulkan::SetupIndexArray() {
+     const bool index_u8 = regs.pipeline.index_array.format == 0;
+     const bool native_u8 = index_u8 && instance.IsIndexTypeUint8Supported();
+     const u32 index_buffer_size = regs.pipeline.num_vertices * (native_u8 ? 1 : 2);
+     const vk::IndexType index_type = native_u8 ? vk::IndexType::eUint8EXT : vk::IndexType::eUint16;
+ 
+-    const u8* index_data =
+-        memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+-                                  regs.pipeline.index_array.offset);
++    const PAddr index_addr = regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
++                             regs.pipeline.index_array.offset;
++    const u32 index_bytes = regs.pipeline.num_vertices * (index_u8 ? 1 : 2);
++    const u8* index_data = VideoCore::GammaSnapshot::Find(index_addr, index_bytes);
++    const bool from_snapshot = index_data != nullptr;
++    if (!index_data) {
++        // GammaOS: bounded (a game, or a list run after its buffer was reused, can name an
++        // index buffer outside mapped memory; the sync path crashed on it too).
++        const auto [p, avail] = memory.GetPhysicalSpan(index_addr);
++        if (!p || avail < index_bytes) {
++            LOG_WARNING(Render_Vulkan, "index buffer {:08X}+{:X} outside memory, draw skipped",
++                        index_addr, index_bytes);
++            return false;
++        }
++        index_data = p;
++    }
+ 
+     auto [index_ptr, index_offset, _] = stream_buffer.Map(index_buffer_size, 2);
+ 
+-    if (index_u8 && !native_u8) {
++    // GammaOS: same deferred copy as the vertex data (see SetupVertexArray).
++    static const bool vtx_defer =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.vtx_defer", false);
++    const bool widen = index_u8 && !native_u8;
++    if (vtx_defer && from_snapshot && stream_buffer.IsCoherent() &&
++        VideoCore::GammaSnapshot::t_owner) {
++        scheduler.Record([keep = VideoCore::GammaSnapshot::t_owner, index_ptr = index_ptr,
++                          index_data, index_buffer_size, widen,
++                          count = regs.pipeline.num_vertices](vk::CommandBuffer) {
++            if (widen) {
++                u16* index_ptr_u16 = reinterpret_cast<u16*>(index_ptr);
++                for (u32 i = 0; i < count; i++) {
++                    index_ptr_u16[i] = index_data[i];
++                }
++            } else {
++                std::memcpy(index_ptr, index_data, index_buffer_size);
++            }
++        });
++    } else if (widen) {
+         u16* index_ptr_u16 = reinterpret_cast<u16*>(index_ptr);
+         for (u32 i = 0; i < regs.pipeline.num_vertices; i++) {
+             index_ptr_u16[i] = index_data[i];
+@@ -707,6 +780,7 @@ void RasterizerVulkan::SetupIndexArray() {
+         [this, index_offset = index_offset, index_type = index_type](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindIndexBuffer(stream_buffer.Handle(), index_offset, index_type);
+         });
++    return true;
+ }
+ 
+ void RasterizerVulkan::DrawTriangles() {
+@@ -822,6 +896,11 @@ void RasterizerVulkan::PrepareUberDraw(u32& variant_key, std::array<u32, 16>& te
+ 
+ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     MICROPROFILE_SCOPE(Vulkan_Drawing);
++    // GammaOS shader reuse: decided before SyncDrawState, whose uniform sync resets the dirty
++    // register table (deciding after it reused a stale fragment shader for every draw).
++    static const bool shader_reuse =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.shader_reuse", false);
++    const bool fs_may_reuse = shader_reuse && !pica.dirty_regs.AnyInRange(0x40, 0x1ff);
+     SyncDrawState();
+ 
+     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
+@@ -878,8 +957,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     SyncTextureUnits(framebuffer);
+     SyncUtilityTextures(framebuffer);
+ 
+-    // Sync and bind the shader
+-    pipeline_cache.UseFragmentShader(regs, user_config);
++    // Sync and bind the shader. GammaOS: when no register the fragment shader config reads
++    // (rasterizer, texturing, framebuffer, lighting: 0x40 to 0x1ff) changed since the previous
++    // draw, the previous shader stands (persist.gammaos.azahar_nano.shader_reuse=1; off by default:
++    // measured neutral on Kirby, 48.7 against 49.2 plain and 52.3 against 52.1 with the worker).
++    pipeline_cache.UseFragmentShader(regs, user_config, fs_may_reuse);
+ 
+     // Sync the LUTs within the texture buffer
+     SyncAndUploadLUTs();
+@@ -1159,27 +1241,33 @@ void RasterizerVulkan::BindTextureCube(const Pica::TexturingRegs::FullTextureCon
+ }
+ 
+ void RasterizerVulkan::FlushAll() {
++    VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     res_cache.FlushAll();
+ }
+ 
+ void RasterizerVulkan::FlushRegion(PAddr addr, u32 size) {
++    VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     res_cache.FlushRegion(addr, size);
+ }
+ 
+ void RasterizerVulkan::InvalidateRegion(PAddr addr, u32 size) {
++    VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     res_cache.InvalidateRegion(addr, size);
+ }
+ 
+ void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
++    VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     res_cache.FlushRegion(addr, size);
+     res_cache.InvalidateRegion(addr, size);
+ }
+ 
+ void RasterizerVulkan::ResetForLoad() {
++    VideoCore::AsyncGpuDrain();
+     res_cache.ResetForLoad();
+ }
+ 
+ void RasterizerVulkan::ClearAll(bool flush) {
++    VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     res_cache.ClearAll(flush);
+ }
+ 
+@@ -1430,6 +1518,7 @@ bool RasterizerVulkan::DiskResourcesLoadCrashed(u64 title_id) {
+ }
+ 
+ void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
++    VideoCore::AsyncGpuDrain(); // GammaOS async GPU: CPU-side access, wait for the worker
+     std::atomic_bool stop_loading = false;
+ 
+     if (switch_disk_resources_callback) {
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 90ed959..f31edfc 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -114,10 +114,10 @@ private:
+     bool AccelerateDrawBatchInternal(bool is_indexed);
+ 
+     /// Setup index array for AccelerateDrawBatch
+-    void SetupIndexArray();
++    bool SetupIndexArray();
+ 
+     /// Setup vertex array for AccelerateDrawBatch
+-    void SetupVertexArray();
++    bool SetupVertexArray();
+ 
+     /// Setup the fixed attribute emulation in vulkan
+     void SetupFixedAttribs();
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.h b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+index 6b56210..82912cd 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.h
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+@@ -37,6 +37,11 @@ public:
+      */
+     std::tuple<u8*, u32, bool> Map(u32 size, u64 alignment);
+ 
++    /// GammaOS: host writes need no explicit clean (deferred copies may land after Commit).
++    bool IsCoherent() const noexcept {
++        return is_coherent;
++    }
++
+     /// Ensures that "size" bytes of memory are available to the GPU, potentially recording a copy.
+     void Commit(u32 size);
+ 

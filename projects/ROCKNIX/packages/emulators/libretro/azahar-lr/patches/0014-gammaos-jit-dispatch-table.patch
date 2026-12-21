@@ -1,0 +1,335 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: fast dispatch table for indirect branches
+
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bbdf925..98d1750 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -16,6 +16,7 @@
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
+ #include "dynarmic/interface/A32/config.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
++#include "dynarmic/backend/x64/exclusive_monitor_friend.h"
+ #include "dynarmic/ir/opt/passes.h"
+ 
+ namespace Dynarmic::Backend::Arm64 {
+@@ -155,8 +156,19 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+     return target;
+ }
+ 
++namespace {
++// GammaOS: the table size is a static of AddressSpace read by its member initializer, so it is
++// set on the way into the base constructor.
++size_t ApplyFastDispatchBits(const A32::UserConfig& conf) {
++    if (conf.fast_dispatch_bits >= 10 && conf.fast_dispatch_bits <= 20) {
++        AddressSpace::fast_dispatch_bits = conf.fast_dispatch_bits;
++    }
++    return conf.code_cache_size;
++}
++}  // namespace
++
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+-        : AddressSpace(conf.code_cache_size)
++        : AddressSpace(ApplyFastDispatchBits(conf))
+         , conf(conf) {
+     EmitPrelude();
+ }
+@@ -316,6 +328,25 @@ void A32AddressSpace::EmitPrelude() {
+             code.B(LE, return_from_run_code);
+         }
+ 
++        if (conf.HasOptimization(OptimizationFlag::FastDispatch) && conf.dispatcher_fast_probe) {
++            // GammaOS: every block exit that is not linked (an RSB miss, a ReturnToDispatch
++            // terminal, a link to a block not compiled yet) used to call the C++ lookup below,
++            // a hash map search. Look in the fast dispatch table first, the same probe the
++            // FastDispatchHint terminal does; the lookup fills the entry on a miss.
++            oaknut::Label miss;
++            static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++            code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++            code.EOR(Xscratch0, X0, X0, LSR, 32);
++            code.UBFX(Xscratch0, Xscratch0, 1, AddressSpace::fast_dispatch_bits);
++            code.LDR(Xscratch1, Xstate, offsetof(A32JitState, fast_dispatch_table));
++            code.ADD(Xscratch1, Xscratch1, Xscratch0, LSL, 4);
++            code.LDP(Xscratch0, Xscratch1, Xscratch1);
++            code.CMP(X0, Xscratch0);
++            code.B(NE, miss);
++            code.BR(Xscratch1);
++            code.l(miss);
++        }
++
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
+         code.LDR(Xscratch0, l_addr);
+@@ -323,7 +354,12 @@ void A32AddressSpace::EmitPrelude() {
+         code.BR(X0);
+ 
+         const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
+-            return self.GetOrEmit(context.GetLocationDescriptor());
++            const IR::LocationDescriptor location = context.GetLocationDescriptor();
++            const CodePtr code_ptr = self.GetOrEmit(location);
++            if (self.conf.HasOptimization(OptimizationFlag::FastDispatch)) {
++                self.FastDispatchInsert(location.Value(), code_ptr);
++            }
++            return code_ptr;
+         };
+ 
+         code.align(8);
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp
+index b9f9624..c6386d6 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -37,6 +37,8 @@ struct Jit::Impl final {
+             jit_interface->is_executing = false;
+         };
+ 
++        current_state.fast_dispatch_table =
++            reinterpret_cast<u64>(current_address_space.FastDispatchTable());
+         HaltReason hr = core.Run(current_address_space, current_state, &halt_reason);
+ 
+         PerformRequestedCacheInvalidation(hr);
+@@ -53,6 +55,8 @@ struct Jit::Impl final {
+             jit_interface->is_executing = false;
+         };
+ 
++        current_state.fast_dispatch_table =
++            reinterpret_cast<u64>(current_address_space.FastDispatchTable());
+         HaltReason hr = core.Step(current_address_space, current_state, &halt_reason);
+ 
+         PerformRequestedCacheInvalidation(hr);
+@@ -80,6 +84,10 @@ struct Jit::Impl final {
+         return current_address_space.GetBlockLocationsSince(cursor, generation);
+     }
+ 
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> GetBlockMap() const {
++        return current_address_space.GetBlockMap();
++    }
++
+     std::size_t PrecompileBlocks(const std::vector<std::uint64_t>& locations) {
+         ASSERT(!jit_interface->is_executing);
+         std::size_t compiled = 0;
+@@ -218,6 +226,10 @@ std::vector<std::uint64_t> Jit::GetCompiledBlockLocationsSince(std::size_t& curs
+     return impl->GetCompiledBlockLocationsSince(cursor, generation);
+ }
+ 
++std::vector<std::pair<std::uint64_t, std::uint64_t>> Jit::GetBlockMap() const {
++    return impl->GetBlockMap();
++}
++
+ std::size_t Jit::PrecompileBlocks(const std::vector<std::uint64_t>& locations) {
+     return impl->PrecompileBlocks(locations);
+ }
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_jitstate.h b/externals/dynarmic/src/dynarmic/backend/arm64/a32_jitstate.h
+index 978bf84..cb2b9ed 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -31,6 +31,9 @@ struct A32JitState {
+ 
+     u32 exclusive_state = 0;
+ 
++    /// AddressSpace::FastDispatchEntry table of the address space running this state.
++    u64 fast_dispatch_table = 0;
++
+     u32 Cpsr() const;
+     void SetCpsr(u32 cpsr);
+ 
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+index 21c6db3..e279ba8 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+@@ -71,6 +71,7 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+ }
+ 
+ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
++    FastDispatchClear();
+     UnprotectCodeMemory();
+ 
+     for (const auto& descriptor : descriptors) {
+@@ -90,6 +91,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+ }
+ 
+ void AddressSpace::ClearCache() {
++    FastDispatchClear();
+     emit_order.clear();
+     clear_generation++;
+     block_entries.clear();
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
+index d6dccf1..1a6ebb4 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
+@@ -42,6 +42,31 @@ public:
+ 
+     CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+ 
++    /// Fast dispatch: a direct-mapped table (location -> host code) the emitted code looks up
++    /// for indirect branches before returning to the dispatcher. Cleared whenever code is
++    /// invalidated or the cache is cleared.
++    struct FastDispatchEntry {
++        u64 location = ~u64{0};
++        CodePtr code_ptr = nullptr;
++    };
++    // GammaOS: table size as a power of two, settable once before the first address space
++    // (16 = 64K entries, 1 MiB; smaller tables fit the L2 at the price of more collisions).
++    static inline size_t fast_dispatch_bits = 16;
++    static u64 FastDispatchIndex(u64 location) {
++        return ((location ^ (location >> 32)) >> 1) & ((u64{1} << fast_dispatch_bits) - 1);
++    }
++    FastDispatchEntry* FastDispatchTable() { return fast_dispatch_table.get(); }
++    void FastDispatchInsert(u64 location, CodePtr code_ptr) {
++        auto& e = fast_dispatch_table[FastDispatchIndex(location)];
++        e.location = location;
++        e.code_ptr = code_ptr;
++    }
++    void FastDispatchClear() {
++        for (size_t i = 0; i < (size_t{1} << fast_dispatch_bits); i++) {
++            fast_dispatch_table[i] = FastDispatchEntry{};
++        }
++    }
++
+     /// Raw location descriptors of all compiled blocks, in the order they were first
+     /// compiled (oldest first), so a warm-up can compile the earliest needed first.
+     std::vector<u64> GetBlockLocations() const {
+@@ -52,7 +77,9 @@ public:
+                 out.push_back(value);
+             }
+         }
++        return out;
+     }
++
+     /// GammaOS: the blocks first compiled since a previous call, for a cheap periodic save.
+     /// `cursor` is the position in the compile order reached last time and `generation` the
+     /// cache generation it belongs to (both start at 0); a cache clear since then starts over.
+@@ -72,6 +99,16 @@ public:
+         return out;
+     }
+ 
++    /// Debug: (host code address, raw location descriptor) of every compiled block, so host
++    /// profiler samples in generated code can be attributed to guest addresses.
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> GetBlockMap() const {
++        std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
++        out.reserve(reverse_block_entries.size());
++        for (const auto& [ptr, loc] : reverse_block_entries) {
++            out.emplace_back(reinterpret_cast<std::uint64_t>(ptr), loc.Value());
++        }
++        return out;
++    }
+ 
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+ 
+@@ -109,6 +146,8 @@ protected:
+ 
+     // A IR::LocationDescriptor will have one current CodePtr.
+     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
++    std::unique_ptr<FastDispatchEntry[]> fast_dispatch_table{
++        new FastDispatchEntry[size_t{1} << fast_dispatch_bits]};  // sized by the current bits
+     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
+     std::vector<u64> emit_order;   // first-compile order (may hold invalidated entries)
+     std::uint64_t clear_generation = 1;   // bumped by every ClearCache
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 909dde7..34e2dac 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -7,6 +7,7 @@
+ #include <oaknut/oaknut.hpp>
+ 
+ #include "dynarmic/backend/arm64/a32_jitstate.h"
++#include "dynarmic/backend/arm64/address_space.h"
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/emit_context.h"
+@@ -118,10 +119,32 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
+     EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+ }
+ 
+-void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool) {
+-    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
++void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
++    if (ctx.conf.HasOptimization(OptimizationFlag::FastDispatch) && !is_single_step) {
++        // Look the target up in the address space's fast dispatch table and jump straight to
++        // its code; fall back to the dispatcher (which fills the entry) on a miss. Same checks
++        // as the dispatcher: a pending halt and, with cycle counting, the remaining ticks.
++        oaknut::Label fail;
++        code.LDAR(Wscratch0, Xhalt);
++        code.CBNZ(Wscratch0, fail);
++        if (ctx.conf.enable_cycle_counting) {
++            code.CMP(Xticks, 0);
++            code.B(LE, fail);
++        }
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        code.EOR(Xscratch0, X0, X0, LSR, 32);
++        code.UBFX(Xscratch0, Xscratch0, 1, AddressSpace::fast_dispatch_bits);
++        code.LDR(Xscratch1, Xstate, offsetof(A32JitState, fast_dispatch_table));
++        code.ADD(Xscratch1, Xscratch1, Xscratch0, LSL, 4);
++        code.LDP(Xscratch0, Xscratch1, Xscratch1);
++        code.CMP(X0, Xscratch0);
++        code.B(NE, fail);
++        code.BR(Xscratch1);
++        code.l(fail);
++    }
+ 
+-    // TODO: Implement FastDispatchHint optimization
++    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+ }
+ 
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+diff --git a/externals/dynarmic/src/dynarmic/interface/A32/a32.h b/externals/dynarmic/src/dynarmic/interface/A32/a32.h
+index 41e3726..d798b1d 100644
+--- a/externals/dynarmic/src/dynarmic/interface/A32/a32.h
++++ b/externals/dynarmic/src/dynarmic/interface/A32/a32.h
+@@ -58,6 +58,9 @@ public:
+     /// AddressSpace::GetBlockLocationsSince); both values start at 0.
+     std::vector<std::uint64_t> GetCompiledBlockLocationsSince(std::size_t& cursor, std::uint64_t& generation) const;
+ 
++    /// Debug: (host code address, raw location descriptor) of every compiled block.
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> GetBlockMap() const;
++
+     /**
+      * Compiles the given blocks now (reading guest code through the usual callbacks), as
+      * execution would on first use. Returns how many were newly compiled.
+diff --git a/externals/dynarmic/src/dynarmic/interface/A32/config.h b/externals/dynarmic/src/dynarmic/interface/A32/config.h
+index 360df06..c509050 100644
+--- a/externals/dynarmic/src/dynarmic/interface/A32/config.h
++++ b/externals/dynarmic/src/dynarmic/interface/A32/config.h
+@@ -228,6 +228,13 @@ struct UserConfig {
+     /// AddTicks and GetTicksRemaining are never called, and no cycle counting is done.
+     bool enable_cycle_counting = true;
+ 
++    /// GammaOS (arm64 backend): the dispatcher probes the fast dispatch table inline before it
++    /// calls into C++ for the block lookup (needs OptimizationFlag::FastDispatch).
++    bool dispatcher_fast_probe = false;
++
++    /// GammaOS: fast dispatch table size as a power of two (default 16 = 64K entries, 1 MiB).
++    /// Applied when the address space is built; the whole process shares one value.
++    std::size_t fast_dispatch_bits = 16;
+     /// This option relates to the CPSR.E flag. Enabling this option disables modification
+     /// of CPSR.E by the emulated program, forcing it to 0.
+     /// NOTE: Calling Jit::SetCpsr with CPSR.E=1 while this option is enabled may result
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 7386e3e..0152daa 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -375,6 +375,24 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
+     config.define_unpredictable_behaviour = true;
+ 
++    // GammaOS: the dispatcher probes the fast dispatch table before its C++ block lookup (a hash
++    // map search on every unlinked block exit, 3 percent of the emulation thread in 3D Land).
++    // persist.gammaos.azahar_nano.jit_disp_probe = 1 / 0 forces it on / off; default Mali only.
++    static const bool disp_probe =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_disp_probe");
++    config.dispatcher_fast_probe = disp_probe;
++
++    // GammaOS: fast dispatch table size, 2^bits entries (persist.gammaos.azahar_nano.jit_disp_bits).
++    // Default 14 on the Mali devices (256 KiB, inside the Cortex-A55's L2: Kirby emulation thread
++    // 13.1 to 13.4 ms a frame against 13.8 with 16), 16 elsewhere (dynarmic's 1 MiB table).
++    {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.jit_disp_bits", v);
++        const int bits = v[0] ? atoi(v) : (Common::GammaOS::IsMaliDevice() ? 14 : 16);
++        if (bits >= 10 && bits <= 20) {
++            config.fast_dispatch_bits = static_cast<std::size_t>(bits);
++        }
++    }
+     // Multi-process state
+     config.processor_id = GetID();
+     config.global_monitor = &exclusive_monitor.monitor;

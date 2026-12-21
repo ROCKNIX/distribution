@@ -1,0 +1,994 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: faster save states (streamed zstd, renderer kept)
+
+diff --git a/src/audio_core/hle/hle.cpp b/src/audio_core/hle/hle.cpp
+index ba8cae2..b3ac672 100644
+--- a/src/audio_core/hle/hle.cpp
++++ b/src/audio_core/hle/hle.cpp
+@@ -496,10 +496,14 @@ void DspHle::Impl::AudioTickCallback(s64 cycles_late) {
+     }
+ 
+     // Reschedule recurrent event
++    // GammaOS: the realtime audio scale is clamped to 0.25..4. A real slowdown stays well inside
++    // that; outside it the frame times come from a stall or a reset (a save state load, a pause,
++    // a long shader compile), and following them stretched or squeezed the audio tick up to a
++    // hundredfold (after a state load Kirby: Planet Robobot's audio thread spun and the game
++    // froze).
+     const double time_scale =
+         Settings::values.enable_realtime_audio
+-            ? std::max(0.01, // Arbitrary small value to prevent time_scale from approaching zero
+-                       Core::System::GetInstance().GetStableFrameTimeScale())
++            ? std::clamp(Core::System::GetInstance().GetStableFrameTimeScale(), 0.25, 4.0)
+             : 1.0;
+     s64 adjusted_ticks = static_cast<s64>(audio_frame_ticks / time_scale - cycles_late);
+     core_timing.ScheduleEvent(adjusted_ticks, tick_event);
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 814863e..55c8a25 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -513,7 +513,7 @@ create_target_directory_groups(citra_core)
+ 
+ target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core input_common)
+ target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib)
+-target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives)
++target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives zstd)
+ 
+ if (ENABLE_WEB_SERVICE)
+     target_link_libraries(citra_core PRIVATE web_service)
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 67c125f..38b525a 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -99,7 +99,10 @@ System::System() : movie{*this}, cheat_engine{*this} {
+     });
+ }
+ 
+-System::~System() = default;
++System::~System() {
++    // GammaOS: never destroy a running save state writer (std::terminate).
++    WaitSaveWriter();
++}
+ 
+ /**
+  * Executes the thread currently scheduled on the given core. Runs a full slice when tight_loop is
+@@ -176,13 +179,18 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         auto info = GetSaveStateInfo(title_id, movie.GetCurrentMovieID(), param);
+         if (info.slot == std::numeric_limits<u32>::max()) {
+             // Should not happen
++            LOG_ERROR(Core, "Load of slot {} refused: no valid state for title {:016X} movie {:016X}",
++                      param, title_id, movie.GetCurrentMovieID());
+             status_details = "Failed to load savestate";
+             return ResultStatus::ErrorSavestate;
+         }
+         if (info.status == Core::SaveStateInfo::ValidationStatus::BuildMismatch) {
++            LOG_ERROR(Core, "Load of slot {} refused: made by build {} {}", param, info.build_name,
++                      info.build_version);
+             status_details = info.build_name;
+             return ResultStatus::ErrorSavestateBuildMismatch;
+         }
++        LOG_INFO(Core, "Load of slot {} requested", param);
+         save_state_slot = param;
+         save_state_request_time = std::chrono::steady_clock::now();
+         save_state_request_status = SaveStateStatus::LOADING;
+@@ -211,6 +219,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+         try {
+             System::LoadState(slot);
+             LOG_INFO(Core, "Load completed");
++            // GammaOS: the loaded system starts with no frame history (the realtime audio
++            // clock would read a scale of 0 and stretch the audio tick a hundredfold).
++            ResetFrameTiming();
++            GammaJitWarm(true);
+         } catch (const std::exception& e) {
+             LOG_ERROR(Core, "Error loading: {}", e.what());
+             status_details = e.what();
+@@ -576,6 +588,12 @@ double System::GetStableFrameTimeScale() {
+     return perf_stats->GetStableFrameTimeScale();
+ }
+ 
++void System::ResetFrameTiming() {
++    if (perf_stats) {
++        perf_stats->ResetFrameTiming();
++    }
++}
++
+ void System::Reschedule() {
+     if (!curr_core_reschedule_pending) {
+         return;
+@@ -620,7 +638,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+ 
+     LOG_DEBUG(HW_Memory, "initialized OK");
+ 
+-    memory = std::make_unique<Memory::MemorySystem>(*this);
++    if (!memory) {
++        memory = std::make_unique<Memory::MemorySystem>(*this);
++    }
+ 
+     timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                                       movie.GetOverrideBaseTicks());
+@@ -689,10 +709,16 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+         registered_image_interface = std::make_shared<Frontend::ImageInterface>();
+     }
+ 
+-    custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
++    if (!custom_tex_manager) {
++        custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
++    }
+ 
+     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
+-    gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
++    if (gpu) {
++        gpu->ResetForLoad();   // kept across a save state load (see Shutdown)
++    } else {
++        gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
++    }
+     gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
+         gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
+     });
+@@ -808,6 +834,7 @@ void System::RegisterImageInterface(std::shared_ptr<Frontend::ImageInterface> im
+ }
+ 
+ void System::Shutdown(bool is_deserializing) {
++    WaitSaveWriter();
+ 
+ #ifdef ENABLE_SCRIPTING
+     // Stop the RPC server before anything its requests may touch is torn down
+@@ -817,7 +844,22 @@ void System::Shutdown(bool is_deserializing) {
+     // Shutdown emulation session
+     is_powered_on = false;
+ 
+-    gpu.reset();
++    // GammaOS: a save state load keeps the GPU (renderer, shader and pipeline caches), the
++    // guest memory it reads and the custom texture manager it holds; the load restores the
++    // memory's contents and GPU::ResetForLoad drops the surface cache. Tearing the renderer
++    // down cost up to 7 s (freeing Kirby: Planet Robobot's pipelines) and every shader had to
++    // be compiled again after the load.
++    if (!is_deserializing) {
++        if (exiting_process && gpu) {
++            // The process ends right after this (azahar-nano leaves with _exit): write the disk
++            // caches the renderer's teardown would write, then leave the renderer to the process
++            // exit. Freeing it (the driver releasing every pipeline) took about 6 s of every exit.
++            gpu->Renderer().Rasterizer()->PersistDiskResources();
++            (void)gpu.release();
++        } else {
++            gpu.reset();
++        }
++    }
+     if (!is_deserializing) {
+         lle_modules.clear();
+ #ifdef ENABLE_GDBSTUB
+@@ -826,7 +868,9 @@ void System::Shutdown(bool is_deserializing) {
+         perf_stats.reset();
+         app_loader.reset();
+     }
+-    custom_tex_manager.reset();
++    if (!is_deserializing) {
++        custom_tex_manager.reset();
++    }
+     archive_manager.reset();
+     service_manager.reset();
+     dsp_core.reset();
+@@ -844,7 +888,9 @@ void System::Shutdown(bool is_deserializing) {
+         room_member->SendGameInfo(game_info);
+     }
+ 
+-    memory.reset();
++    if (!is_deserializing) {
++        memory.reset();
++    }
+ 
+     SetInfoLEDColor({});
+ 
+diff --git a/src/core/core.h b/src/core/core.h
+index 23f583e..240c6f1 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -160,6 +160,12 @@ public:
+     /// Shutdown the emulated system.
+     void Shutdown(bool is_deserializing = false);
+ 
++    /// GammaOS: the next Shutdown ends the process's emulation for good (the nano frontend exits
++    /// right after it): the GPU's disk caches are written but the renderer is not freed.
++    void SetExitingProcess(bool exiting) {
++        exiting_process = exiting;
++    }
++
+     /// Shutdown and then load again
+     void Reset();
+ 
+@@ -219,6 +225,9 @@ public:
+ 
+     double GetStableFrameTimeScale();
+ 
++    /// Drop the time spent paused from the frame timing (see PerfStats::ResetFrameTiming).
++    void ResetFrameTiming();
++
+     /**
+      * Gets a reference to the emulated CPU.
+      * @returns A reference to the emulated CPU.
+@@ -407,6 +416,9 @@ public:
+ 
+     void SaveState(u32 slot) const;
+ 
++    /// GammaOS: waits for a save state still being compressed and written in the background.
++    void WaitSaveWriter() const;
++
+     void LoadState(u32 slot);
+ 
+     std::vector<u8> SaveStateBuffer() const;
+@@ -476,6 +488,9 @@ public:
+     }
+ 
+ private:
++    /// GammaOS: compresses and writes the last save state off the emulation thread.
++    mutable std::thread gamma_save_writer;
++
+     /**
+      * Initialize the emulated system.
+      * @param emu_window Reference to the host-system window used for video output and keyboard
+@@ -559,6 +574,7 @@ private:
+     Common::Event pending_work_event;
+ 
+     std::atomic_bool is_powered_on{};
++    bool exiting_process = false;
+ 
+     SaveStateStatus save_state_status = SaveStateStatus::NONE;
+     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
+diff --git a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
+index 4c41d2c..532b6be 100644
+--- a/src/core/perf_stats.cpp
++++ b/src/core/perf_stats.cpp
+@@ -254,6 +254,17 @@ void FrameLimiter::SetWaitCallback(WaitCallback callback) {
+     wait_callback = std::move(callback);
+ }
+ 
++void PerfStats::ResetFrameTiming() {
++    std::scoped_lock lock{object_mutex};
++
++    const auto now = Clock::now();
++    const auto nominal = duration_cast<Clock::duration>(DoubleSecs(FRAME_LENGTH));
++    frame_begin = now;
++    previous_frame_end = now;
++    previous_frame_length = nominal;
++    previous_previous_frame_length = nominal;
++}
++
+ void FrameLimiter::WaitOnce() {
+     if (frame_advancing_enabled) {
+         // Frame advancing is enabled: wait on event instead of doing framelimiting
+diff --git a/src/core/perf_stats.h b/src/core/perf_stats.h
+index 4be8454..c195506 100644
+--- a/src/core/perf_stats.h
++++ b/src/core/perf_stats.h
+@@ -115,6 +115,14 @@ public:
+      */
+     double GetStableFrameTimeScale() const;
+ 
++    /**
++     * Forget the wall-clock frame timing across a pause. The time spent paused is not a
++     * frame: left in, the first frame after a long pause measures minutes, and the
++     * realtime-audio tick (which divides its period by this scale) then runs audio frames
++     * back to back with no emulation until two normal frames wash it out.
++     */
++    void ResetFrameTiming();
++
+     void AddArticBaseTraffic(u32 bytes) {
+         artic_transmitted += bytes;
+     }
+diff --git a/src/core/savestate.cpp b/src/core/savestate.cpp
+index 2337bcc..5bd1227 100644
+--- a/src/core/savestate.cpp
++++ b/src/core/savestate.cpp
+@@ -3,7 +3,11 @@
+ // Refer to the LICENSE.txt file included.
+ 
+ #include <chrono>
++#include <deque>
++#include <memory>
+ #include <sstream>
++#include <streambuf>
++#include <zstd.h>
+ #include <cryptopp/hex.h>
+ #include <fmt/ranges.h>
+ #include "common/archives.h"
+@@ -74,9 +78,16 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64
+         info.build_name = build_name;
+         info.build_version = build_version;
+ 
+-        info.status = Common::g_build_version == info.build_version
++        // A state written by the file writer before it recorded the version has
++        // an empty field: it comes from a revision of the same build line, not
++        // from a different release, so it is a revision mismatch (loadable).
++        info.status = (Common::g_build_version == info.build_version || info.build_version.empty())
+                           ? SaveStateInfo::ValidationStatus::RevisionMismatch
+                           : SaveStateInfo::ValidationStatus::BuildMismatch;
++        if (info.status == SaveStateInfo::ValidationStatus::RevisionMismatch) {
++            LOG_WARNING(Core, "Save state {} was made by revision {}; loading it anyway", path,
++                        build_name);
++        }
+     }
+     return true;
+ }
+@@ -145,6 +156,178 @@ SaveStateInfo GetSaveStateInfo(u64 program_id, u64 movie_id, u32 slot) {
+     return info;
+ }
+ 
++void System::WaitSaveWriter() const {
++    if (gamma_save_writer.joinable()) {
++        gamma_save_writer.join();
++    }
++}
++
++
++namespace {
++
++// GammaOS: save states move through memory in pieces instead of whole copies. A state is up
++// to ~300 MB serialized (a New 3DS title's FCRAM); the stock path held the growing string
++// stream, its str() copy and a compressed buffer at once (a 740 MB spike for Mario Kart 7),
++// and loading held the decompressed vector, a string copy and the string stream's own copy.
++// On a 4 GB device the low memory killer took the game during saves and loads.
++
++/// Output stream buffer that appends to fixed-size chunks (no reallocation, no copies).
++class ChunkOutBuf final : public std::streambuf {
++public:
++    static constexpr std::size_t ChunkSize = 4 << 20;
++
++    std::size_t Size() const {
++        if (chunks.empty()) {
++            return 0;
++        }
++        return (chunks.size() - 1) * ChunkSize + static_cast<std::size_t>(pptr() - pbase());
++    }
++
++    /// Hands the chunks over in order; the last one is sized to its used part.
++    std::deque<std::vector<char>> Take() {
++        if (!chunks.empty()) {
++            chunks.back().resize(static_cast<std::size_t>(pptr() - pbase()));
++            chunks.back().shrink_to_fit();
++        }
++        setp(nullptr, nullptr);
++        return std::move(chunks);
++    }
++
++protected:
++    int_type overflow(int_type ch) override {
++        chunks.emplace_back(ChunkSize);
++        char* base = chunks.back().data();
++        setp(base, base + ChunkSize);
++        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
++            *pptr() = traits_type::to_char_type(ch);
++            pbump(1);
++        }
++        return traits_type::not_eof(ch);
++    }
++
++    std::streamsize xsputn(const char* data, std::streamsize count) override {
++        std::streamsize done = 0;
++        while (done < count) {
++            if (pptr() == epptr()) {
++                overflow(traits_type::eof());
++            }
++            const std::streamsize n = std::min<std::streamsize>(count - done, epptr() - pptr());
++            std::memcpy(pptr(), data + done, static_cast<std::size_t>(n));
++            pbump(static_cast<int>(n));
++            done += n;
++        }
++        return done;
++    }
++
++private:
++    std::deque<std::vector<char>> chunks;
++};
++
++/// Input stream buffer that decompresses a zstd stream from a file as it is read.
++class ZstdFileInBuf final : public std::streambuf {
++public:
++    explicit ZstdFileInBuf(FileUtil::IOFile& file_) : file{file_}, dctx{ZSTD_createDCtx()} {
++        in.resize(ZSTD_DStreamInSize());
++        out.resize(ZSTD_DStreamOutSize());
++        setg(out.data(), out.data(), out.data());
++    }
++    ~ZstdFileInBuf() override {
++        ZSTD_freeDCtx(dctx);
++    }
++    bool Failed() const {
++        return failed;
++    }
++
++protected:
++    int_type underflow() override {
++        if (gptr() < egptr()) {
++            return traits_type::to_int_type(*gptr());
++        }
++        while (!failed) {
++            if (in_pos == in_size && !eof) {
++                in_size = file.ReadBytes(in.data(), in.size());
++                in_pos = 0;
++                eof = in_size == 0;
++            }
++            if (in_pos == in_size && eof) {
++                break;
++            }
++            ZSTD_inBuffer src{in.data(), in_size, in_pos};
++            ZSTD_outBuffer dst{out.data(), out.size(), 0};
++            const std::size_t ret = ZSTD_decompressStream(dctx, &dst, &src);
++            in_pos = src.pos;
++            if (ZSTD_isError(ret)) {
++                LOG_ERROR(Core, "save state: decompression failed: {}", ZSTD_getErrorName(ret));
++                failed = true;
++                break;
++            }
++            if (dst.pos > 0) {
++                setg(out.data(), out.data(), out.data() + dst.pos);
++                return traits_type::to_int_type(*gptr());
++            }
++        }
++        return traits_type::eof();
++    }
++
++private:
++    FileUtil::IOFile& file;
++    ZSTD_DCtx* dctx;
++    std::vector<char> in;
++    std::vector<char> out;
++    std::size_t in_size = 0, in_pos = 0;
++    bool eof = false;
++    bool failed = false;
++};
++
++/// Compresses the chunks into the file as one zstd frame (with its content size, so the
++/// whole-buffer decompressor reads it too), freeing each chunk once it is consumed.
++bool WriteCompressedChunks(FileUtil::IOFile& file, std::deque<std::vector<char>>& chunks,
++                           std::size_t total, int level, std::size_t* compressed) {
++    ZSTD_CCtx* cctx = ZSTD_createCCtx();
++    if (!cctx) {
++        return false;
++    }
++    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
++    ZSTD_CCtx_setPledgedSrcSize(cctx, total);
++    std::vector<char> out(ZSTD_CStreamOutSize());
++    bool ok = true;
++    *compressed = 0;
++    const auto drain = [&](ZSTD_inBuffer& src, ZSTD_EndDirective mode) {
++        for (;;) {
++            ZSTD_outBuffer dst{out.data(), out.size(), 0};
++            const std::size_t remaining = ZSTD_compressStream2(cctx, &dst, &src, mode);
++            if (ZSTD_isError(remaining)) {
++                LOG_ERROR(Core, "save state: compression failed: {}",
++                          ZSTD_getErrorName(remaining));
++                return false;
++            }
++            if (dst.pos > 0) {
++                if (file.WriteBytes(out.data(), dst.pos) != dst.pos) {
++                    return false;
++                }
++                *compressed += dst.pos;
++            }
++            const bool done = mode == ZSTD_e_end ? remaining == 0 : src.pos == src.size;
++            if (done) {
++                return true;
++            }
++        }
++    };
++    while (ok && !chunks.empty()) {
++        ZSTD_inBuffer src{chunks.front().data(), chunks.front().size(), 0};
++        ok = drain(src, ZSTD_e_continue);
++        chunks.pop_front();
++    }
++    if (ok) {
++        ZSTD_inBuffer empty{nullptr, 0, 0};
++        ok = drain(empty, ZSTD_e_end);
++    }
++    ZSTD_freeCCtx(cctx);
++    return ok;
++}
++
++} // namespace
++
+ void System::SaveState(u32 slot) const {
+     if (app_loader) {
+         if (!app_loader->SupportsSaveStates()) {
+@@ -152,15 +335,25 @@ void System::SaveState(u32 slot) const {
+                                      "loader (Artic Base).");
+         }
+     }
+-
+-    std::ostringstream sstream{std::ios_base::binary};
+-    // Serialize
+-    oarchive oa{sstream};
+-    oa&* this;
+-
+-    const std::string& str{sstream.str()};
+-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
+-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
++    // GammaOS: one save at a time; the previous one may still be writing.
++    WaitSaveWriter();
++
++    // GammaOS: only serializing needs the emulation stopped (1.3 s for Kirby: Planet Robobot's
++    // 295 MB). Compressing and writing run on a writer thread; the file is written under a
++    // temporary name and renamed into place, so the slot file is never half written. Loads,
++    // the next save and shutdown wait for the writer.
++    const auto t0 = std::chrono::steady_clock::now();
++    auto chunk_buf = std::make_shared<ChunkOutBuf>();
++    {
++        // Serialize (the archive is finished before the chunks move to the writer)
++        std::ostream ostream{chunk_buf.get()};
++        oarchive oa{ostream};
++        oa&* this;
++    }
++    const std::size_t total = chunk_buf->Size();
++    auto chunks = std::make_shared<std::deque<std::vector<char>>>(chunk_buf->Take());
++    chunk_buf.reset();
++    const auto t1 = std::chrono::steady_clock::now();
+ 
+     const u64 movie_id = movie.GetCurrentMovieID();
+     const auto path = GetSaveStatePath(title_id, movie_id, slot);
+@@ -168,11 +361,6 @@ void System::SaveState(u32 slot) const {
+         throw std::runtime_error("Could not create path " + path);
+     }
+ 
+-    FileUtil::IOFile file(path, "wb");
+-    if (!file) {
+-        throw std::runtime_error("Could not open file " + path);
+-    }
+-
+     CSTHeader header{};
+     header.filetype = header_magic_bytes;
+     header.program_id = title_id;
+@@ -187,14 +375,48 @@ void System::SaveState(u32 slot) const {
+     std::memset(header.build_name.data(), 0, sizeof(header.build_name));
+     std::memcpy(header.build_name.data(), build_fullname.c_str(),
+                 std::min(build_fullname.length(), sizeof(header.build_name) - 1));
++    // The file writer never recorded the build version (the in-memory writer
++    // below does), so every state looked like it came from another build.
++    const std::string build_version = Common::g_build_version;
++    std::memset(header.build_version.data(), 0, sizeof(header.build_version));
++    std::memcpy(header.build_version.data(), build_version.c_str(),
++                std::min(build_version.length(), sizeof(header.build_version) - 1));
+ 
+-    if (file.WriteBytes(&header, sizeof(header)) != sizeof(header) ||
+-        file.WriteBytes(buffer.data(), buffer.size()) != buffer.size()) {
+-        throw std::runtime_error("Could not write to file " + path);
+-    }
++    gamma_save_writer = std::thread([chunks, total, header, path, t0, t1]() {
++        const auto ms = [](auto a, auto b) {
++            return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
++        };
++        // GammaOS: level 1 instead of the default 3 (2.4 s -> 1.2 s for 295 MB, about 10%
++        // bigger); any level loads the same. Compressed straight into the file chunk by chunk.
++        const std::string tmp_path = path + ".tmp";
++        std::size_t compressed = 0;
++        {
++            FileUtil::IOFile file(tmp_path, "wb");
++            if (!file || file.WriteBytes(&header, sizeof(header)) != sizeof(header) ||
++                !WriteCompressedChunks(file, *chunks, total, 1, &compressed)) {
++                LOG_ERROR(Core, "save state: could not write {}", tmp_path);
++                chunks->clear();
++                file.Close();
++                FileUtil::Delete(tmp_path);
++                return;
++            }
++        }
++        const auto t2 = std::chrono::steady_clock::now();
++        if (!FileUtil::Rename(tmp_path, path)) {
++            LOG_ERROR(Core, "save state: could not rename {} to {}", tmp_path, path);
++            FileUtil::Delete(tmp_path);
++            return;
++        }
++        const auto t3 = std::chrono::steady_clock::now();
++        LOG_INFO(Core,
++                 "save state: serialize {} ms ({} MB, emulation paused), compress and write {} ms "
++                 "({} MB), rename {} ms",
++                 ms(t0, t1), total >> 20, ms(t1, t2), compressed >> 20, ms(t2, t3));
++    });
+ }
+ 
+ void System::LoadState(u32 slot) {
++    WaitSaveWriter();
+     if (app_loader) {
+         if (!app_loader->SupportsSaveStates()) {
+             throw std::runtime_error("Savestates are not supported by the current application "
+@@ -209,39 +431,38 @@ void System::LoadState(u32 slot) {
+     const u64 movie_id = movie.GetCurrentMovieID();
+     const auto path = GetSaveStatePath(title_id, movie_id, slot);
+ 
+-    std::vector<u8> decompressed;
+-    {
+-        std::vector<u8> buffer(FileUtil::GetSize(path) - sizeof(CSTHeader));
+-
+-        FileUtil::IOFile file(path, "rb");
+-
+-        // load header
+-        CSTHeader header;
+-        if (file.ReadBytes(&header, sizeof(header)) != sizeof(header)) {
+-            throw std::runtime_error("Could not read from file at " + path);
+-        }
++    FileUtil::IOFile file(path, "rb");
+ 
+-        // validate header
+-        SaveStateInfo info;
+-        info.slot = slot;
+-        if (!ValidateSaveState(header, info, title_id, movie_id) ||
+-            info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
+-            throw std::runtime_error("Invalid savestate");
+-        }
++    // load header
++    CSTHeader header;
++    if (!file || file.ReadBytes(&header, sizeof(header)) != sizeof(header)) {
++        throw std::runtime_error("Could not read from file at " + path);
++    }
+ 
+-        if (file.ReadBytes(buffer.data(), buffer.size()) != buffer.size()) {
+-            throw std::runtime_error("Could not read from file at " + path);
+-        }
+-        decompressed = Common::Compression::DecompressDataZSTD(buffer);
++    // validate header
++    SaveStateInfo info;
++    info.slot = slot;
++    if (!ValidateSaveState(header, info, title_id, movie_id) ||
++        info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
++        throw std::runtime_error("Invalid savestate");
+     }
+-    std::istringstream sstream{
+-        std::string{reinterpret_cast<char*>(decompressed.data()), decompressed.size()},
+-        std::ios_base::binary};
+-    decompressed.clear();
++
++    // GammaOS: decompressed while the archive reads it (see ChunkOutBuf); the whole state is
++    // never held in memory.
++    const auto t0 = std::chrono::steady_clock::now();
++    ZstdFileInBuf zbuf{file};
++    std::istream istream{&zbuf};
+ 
+     // Deserialize
+-    iarchive ia{sstream};
++    iarchive ia{istream};
+     ia&* this;
++    if (zbuf.Failed()) {
++        throw std::runtime_error("Could not decompress the savestate at " + path);
++    }
++    LOG_INFO(Core, "load state: read, decompress and deserialize {} ms",
++             std::chrono::duration_cast<std::chrono::milliseconds>(
++                 std::chrono::steady_clock::now() - t0)
++                 .count());
+ }
+ 
+ std::vector<u8> System::SaveStateBuffer() const {
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index 99bec86..9a9cd13 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -2,7 +2,24 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <dlfcn.h>
++#include <sched.h>
++#include <sys/resource.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++#include <atomic>
++#include <chrono>
++#include <string>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include <vector>
+ #include "common/archives.h"
++#include "common/gammaos_tweak.h"
+ #include "common/hacks/hack_manager.h"
+ #include "common/microprofile.h"
+ #include "core/core.h"
+@@ -17,6 +34,7 @@
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/pica/regs_lcd.h"
+ #include "video_core/renderer_base.h"
++#include "video_core/renderer_vulkan/vk_gammaos_game_prop.h"
+ #include "video_core/renderer_software/sw_blitter.h"
+ #include "video_core/right_eye_disabler.h"
+ #include "video_core/video_core.h"
+@@ -90,10 +108,7 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
+          Frontend::EmuWindow* secondary_window)
+     : right_eye_disabler{std::make_unique<RightEyeDisabler>(*this)},
+       impl{std::make_unique<Impl>(system, emu_window, secondary_window)} {
+-    impl->vblank_event = impl->timing.RegisterEvent(
+-        "GPU::VBlankCallback",
+-        [this](uintptr_t user_data, s64 cycles_late) { VBlankCallback(user_data, cycles_late); });
+-    impl->timing.ScheduleEvent(FRAME_TICKS, impl->vblank_event);
++    RegisterVBlank();
+ 
+     // Bind the rasterizer to the PICA GPU
+     impl->pica.BindRasterizer(impl->rasterizer);
+@@ -155,6 +170,22 @@ void GPU::InvalidateRegion(PAddr addr, u32 size) {
+     impl->rasterizer->InvalidateRegion(addr, size);
+ }
+ 
++void GPU::RegisterVBlank() {
++    impl->vblank_event = impl->Timing().RegisterEvent(
++        "GPU::VBlankCallback",
++        [this](uintptr_t user_data, s64 cycles_late) { VBlankCallback(user_data, cycles_late); });
++    impl->Timing().ScheduleEvent(FRAME_TICKS, impl->vblank_event);
++}
++
++void GPU::ResetForLoad() {
++    // The emulated system around the GPU was rebuilt: its vblank event goes on the new timing
++    // (the loaded state then replaces the event queue), every cached surface is dropped
++    // without a flush (the loaded memory replaces what it holds), and the state the PICA core
++    // keeps between command lists starts over. The shader and pipeline caches stay.
++    RegisterVBlank();
++    impl->rasterizer->ResetForLoad();
++    impl->pica.ResetForLoad();
++}
+ void GPU::ClearAll(bool flush) {
+     impl->rasterizer->ClearAll(flush);
+ }
+@@ -571,7 +602,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+     impl->renderer->SwapBuffers();
+ 
+     // Reschedule recurrent event
+-    impl->timing.ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);
++    impl->Timing().ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);
+ }
+ 
+ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
+diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
+index a88648f..090dd1a 100644
+--- a/src/video_core/gpu.h
++++ b/src/video_core/gpu.h
+@@ -8,6 +8,8 @@
+ #include <functional>
+ #include <memory>
+ #include <optional>
++#include <mutex>
++#include <vector>
+ #include <boost/serialization/access.hpp>
+ 
+ #include "core/hle/result.h"
+@@ -63,6 +65,10 @@ public:
+     /// Flushes and invalidates all memory in the rasterizer cache and removes any leftover state.
+     void ClearAll(bool flush);
+ 
++    /// GammaOS: after a save state load rebuilt the emulated system around this GPU (see
++    /// Core::System::Shutdown), attaches it to the new timing and drops the surface cache.
++    void ResetForLoad();
++
+     /// Executes the provided GSP command.
+     Result Execute(const Service::GSP::Command& command);
+ 
+@@ -117,6 +123,8 @@ private:
+ 
+     void MemoryTransfer();
+ 
++    void RegisterVBlank();
++
+     void VBlankCallback(uintptr_t user_data, s64 cycles_late);
+ 
+     friend class boost::serialization::access;
+diff --git a/src/video_core/gpu_impl.h b/src/video_core/gpu_impl.h
+index 14ac286..ba616da 100644
+--- a/src/video_core/gpu_impl.h
++++ b/src/video_core/gpu_impl.h
+@@ -24,7 +24,6 @@
+ 
+ namespace VideoCore {
+ struct GPU::Impl {
+-    Core::Timing& timing;
+     Core::System& system;
+     Memory::MemorySystem& memory;
+     std::shared_ptr<Pica::DebugContext> debug_context;
+@@ -38,11 +37,16 @@ struct GPU::Impl {
+ 
+     explicit Impl(Core::System& system, Frontend::EmuWindow& emu_window,
+                   Frontend::EmuWindow* secondary_window)
+-        : timing{system.CoreTiming()}, system{system}, memory{system.Memory()},
++        : system{system}, memory{system.Memory()},
+           debug_context{Pica::g_debug_context}, pica{memory, debug_context},
+           renderer{VideoCore::CreateRenderer(emu_window, secondary_window, pica, system)},
+           rasterizer{renderer->Rasterizer()},
+           sw_blitter{std::make_unique<SwRenderer::SwBlitter>(memory, rasterizer)} {}
+     ~Impl() = default;
++
++    /// GammaOS: looked up each time; a save state load rebuilds the timing but keeps the GPU.
++    Core::Timing& Timing() {
++        return system.CoreTiming();
++    }
+ };
+ } // namespace VideoCore
+\ No newline at end of file
+diff --git a/src/video_core/pica/pica_core.h b/src/video_core/pica/pica_core.h
+index 6f564c7..ffc53f3 100644
+--- a/src/video_core/pica/pica_core.h
++++ b/src/video_core/pica/pica_core.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <functional>
+ #include <optional>
+ #include "common/common_types.h"
+ #include "core/hle/service/gsp/gsp_interrupt.h"
+@@ -118,6 +119,12 @@ public:
+ 
+     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
+ 
++
++    /// GammaOS: forgets the state kept between command lists (skip learning),
++    /// for a save state load.
++    void ResetForLoad() {
++    }
++
+     void SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt);
+ 
+     void ProcessCmdList(PAddr list, u32 size);
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 30841e7..603b692 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -1781,6 +1781,18 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
+     slot_surfaces.erase(surface_id);
+ }
+ 
++template <class T>
++void RasterizerCache<T>::ResetForLoad() {
++    for (auto& [page, surfaces] : page_table) {
++        while (!surfaces.empty()) {
++            UnregisterSurface(surfaces.back());
++        }
++    }
++    ClearAll(false);
++    runtime.Finish();
++    RunGarbageCollector();
++}
++
+ template <class T>
+ void RasterizerCache<T>::UnregisterAll() {
+     FlushAll();
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 13dea38..c209b46 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -184,6 +184,12 @@ private:
+     /// Removes any framebuffers that reference the provided surface_id.
+     void RemoveFramebuffers(SurfaceId surface_id);
+ 
++public:
++    /// GammaOS: unregisters every surface without flushing it (save state load).
++    void ResetForLoad();
++
++private:
++
+     /// Removes any references of the provided surface id from cached texture cubes.
+     void RemoveTextureCubeFace(SurfaceId surface_id);
+ 
+diff --git a/src/video_core/rasterizer_interface.h b/src/video_core/rasterizer_interface.h
+index 7846a8a..017b9df 100644
+--- a/src/video_core/rasterizer_interface.h
++++ b/src/video_core/rasterizer_interface.h
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <atomic>
+ #include <functional>
++#include <span>
+ #include "common/common_types.h"
+ 
+ namespace Pica {
+@@ -57,6 +58,12 @@ public:
+     /// Removes as much state as possible from the rasterizer in preparation for a save/load state
+     virtual void ClearAll(bool flush) = 0;
+ 
++    /// GammaOS: drops every cached surface without writing it back (a save state load replaces
++    /// guest memory); the shader and pipeline caches stay.
++    virtual void ResetForLoad() {
++        ClearAll(false);
++    }
++
+     /// Attempt to use a faster method to perform a display transfer with is_texture_copy = 0
+     virtual bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig&) {
+         return false;
+@@ -94,6 +101,10 @@ public:
+         return false;
+     }
+ 
++    /// GammaOS: write what the disk caches still hold in memory (what tearing the renderer down
++    /// would write), for a process that ends without that teardown.
++    virtual void PersistDiskResources() {}
++
+     static void SetSwitchDiskResourcesCallback(const DiskResourceLoadCallback& callback) {
+         switch_disk_resources_callback = callback;
+     }
+diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+index 4cc7777..4001034 100644
+--- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
++++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+@@ -861,6 +861,10 @@ void RasterizerOpenGL::FlushAndInvalidateRegion(PAddr addr, u32 size) {
+     res_cache.InvalidateRegion(addr, size);
+ }
+ 
++void RasterizerOpenGL::ResetForLoad() {
++    res_cache.ResetForLoad();
++}
++
+ void RasterizerOpenGL::ClearAll(bool flush) {
+     res_cache.ClearAll(flush);
+ }
+diff --git a/src/video_core/renderer_opengl/gl_rasterizer.h b/src/video_core/renderer_opengl/gl_rasterizer.h
+index fef649e..e5cefc0 100644
+--- a/src/video_core/renderer_opengl/gl_rasterizer.h
++++ b/src/video_core/renderer_opengl/gl_rasterizer.h
+@@ -50,6 +50,7 @@ public:
+     void InvalidateRegion(PAddr addr, u32 size) override;
+     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
+     void ClearAll(bool flush) override;
++    void ResetForLoad() override;
+     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) override;
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;
+     bool AccelerateFill(const Pica::MemoryFillConfig& config) override;
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index b1d1ffb..7a6058d 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -199,6 +199,10 @@ void PipelineCache::BuildLayout() {
+ }
+ 
+ PipelineCache::~PipelineCache() {
++    PersistDiskCache();
++}
++
++void PipelineCache::PersistDiskCache() {
+     pipeline_workers.WaitForRequests();
+     fast_pipeline_workers.WaitForRequests();
+     SaveFixedStates();
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 251aa88..742f8d0 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -51,6 +51,9 @@ public:
+                            RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue);
+     ~PipelineCache();
+ 
++    /// GammaOS: finishes the queued compiles and writes the fixed states and the driver pipeline
++    /// cache (when it grew), as the destructor does; the process exit path calls it instead.
++    void PersistDiskCache();
+     /// Acquires and binds a free descriptor set from the appropriate heap.
+     vk::DescriptorSet Acquire(DescriptorHeapType type) {
+         const u32 index = static_cast<u32>(type);
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index a0588cf..1236bcc 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1175,6 +1175,10 @@ void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
+     res_cache.InvalidateRegion(addr, size);
+ }
+ 
++void RasterizerVulkan::ResetForLoad() {
++    res_cache.ResetForLoad();
++}
++
+ void RasterizerVulkan::ClearAll(bool flush) {
+     res_cache.ClearAll(flush);
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 27e1de4..90ed959 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -57,6 +57,9 @@ public:
+     }
+     void LoadDefaultDiskResources(const std::atomic_bool& stop_loading,
+                                   const VideoCore::DiskResourceLoadCallback& callback) override;
++    void PersistDiskResources() override {
++        pipeline_cache.PersistDiskCache();
++    }
+ 
+     void DrawTriangles() override;
+     void FlushAll() override;
+@@ -64,6 +67,7 @@ public:
+     void InvalidateRegion(PAddr addr, u32 size) override;
+     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
+     void ClearAll(bool flush) override;
++    void ResetForLoad() override;
+     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) override;
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;
+     bool AccelerateFill(const Pica::MemoryFillConfig& config) override;

@@ -1,0 +1,442 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: fastmem for the CPU JIT
+
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 87d4e4d..170bc6b 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -375,6 +375,23 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+         // writes use the main table that sits a fixed distance below it.
+         config.page_table = &current_page_table->GetReadPointerArray();
+         config.page_table_write_table_below = Memory::PageTable::ReadTableDistance();
++
++        // GammaOS fastmem: guest loads and stores become one host access into a 4 GB view of
++        // this address space; pages the view does not map fault, and dynarmic recompiles that
++        // block to use the page table (the read/write tables above).
++        // persist.gammaos.azahar_nano.fastmem=0 keeps every access on the page table.
++        static const bool fastmem_enabled = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("persist.gammaos.azahar_nano.fastmem", v);
++            return v[0] != '0';
++        }();
++        if (fastmem_enabled) {
++            if (u8* const base = memory.GetFastmemBase(*current_page_table)) {
++                config.fastmem_pointer = reinterpret_cast<uintptr_t>(base);
++                config.recompile_on_fastmem_failure = true;
++                config.fastmem_exclusive_access = false;
++            }
++        }
+     }
+     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
+     config.define_unpredictable_behaviour = true;
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index a57d5be..d59d84b 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -56,6 +56,186 @@ void PageTable::Clear() {
+     pointers.read_raw.fill(nullptr);
+     pointers.refs.fill(MemoryRef());
+     attributes.fill(PageType::Unmapped);
++    ResyncFastmem();
++}
++
++// GammaOS fastmem. Guest RAM lives in one memfd (GuestRam below) so a page can be mapped a
++// second time into a 4 GB view per page table, at its guest virtual address. The JIT accesses
++// guest memory with a single host load/store at view base + guest address; a page the table
++// does not back with RAM (unmapped, I/O, rasterizer cached for writes) has no access in the view,
++// the access faults and dynarmic recompiles that block to go through the page table.
++namespace {
++constexpr std::size_t kHostPage = 4096;
++constexpr std::size_t kFastmemSpan = (std::size_t{1} << 32) + 0x10000; // + room for wide accesses
++
++struct GuestRam {
++    int fd = -1;
++    u8* base = nullptr;
++    std::size_t size = 0;
++};
++GuestRam g_guest_ram; // set by the (single) MemorySystem::Impl
++
++/// Per-page view state: 0 = no access, otherwise (ram page + 1) << 2 | prot.
++u32 ViewState(u8* write, u8* read, off_t& offset, int& prot) {
++    u8* const p = write ? write : read;
++    if (!p || g_guest_ram.fd < 0 || p < g_guest_ram.base ||
++        p >= g_guest_ram.base + g_guest_ram.size) {
++        return 0;
++    }
++    const std::size_t off = static_cast<std::size_t>(p - g_guest_ram.base);
++    if (off % kHostPage != 0) {
++        return 0;
++    }
++    offset = static_cast<off_t>(off);
++    prot = write ? (PROT_READ | PROT_WRITE) : PROT_READ;
++    return static_cast<u32>(((off / kHostPage) + 1) << 2) | static_cast<u32>(prot);
++}
++} // namespace
++
++struct FastmemView;
++// Inside a FastmemBatch, view changes are collected into runs of consecutive pages and applied
++// with one mmap per run when the outermost batch ends (marking a texture's pages one by one
++// was one syscall per page). Only the emulation thread changes page tables.
++int g_fastmem_batch_depth = 0;
++std::vector<FastmemView*> g_fastmem_batched;
++
++struct FastmemView {
++    u8* base = nullptr;
++    std::vector<u32> state;
++    // Pages changed while batching (their target is already in `state`).
++    std::vector<u32> pending;
++    bool queued = false;
++
++    FastmemView() : state(PAGE_TABLE_NUM_ENTRIES, 0) {
++        void* p = mmap(nullptr, kFastmemSpan, PROT_NONE,
++                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++        base = p == MAP_FAILED ? nullptr : static_cast<u8*>(p);
++    }
++    ~FastmemView() {
++        if (base) {
++            munmap(base, kFastmemSpan);
++        }
++    }
++    FastmemView(const FastmemView&) = delete;
++    FastmemView& operator=(const FastmemView&) = delete;
++
++    // Applies the pending pages: sorted, then one mmap per run of consecutive pages with the
++    // same protection and consecutive RAM offsets.
++    void FlushRun() {
++        if (pending.empty()) {
++            return;
++        }
++        std::sort(pending.begin(), pending.end());
++        pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
++        const auto apply = [&](std::size_t first, std::size_t count) {
++            const u32 st = state[first];
++            u8* const addr = base + first * kHostPage;
++            const std::size_t len = count * kHostPage;
++            const int prot = static_cast<int>(st & 3u);
++            if (st == 0) {
++                mmap(addr, len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
++                     -1, 0);
++                return;
++            }
++            const off_t offset = static_cast<off_t>((st >> 2) - 1) * static_cast<off_t>(kHostPage);
++            if (mmap(addr, len, prot, MAP_FIXED | MAP_SHARED, g_guest_ram.fd, offset) == MAP_FAILED) {
++                LOG_ERROR(HW_Memory, "fastmem: mapping pages {:05X}+{} failed ({})", first, count,
++                          errno);
++                mmap(addr, len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
++                     -1, 0);
++                std::fill_n(state.begin() + first, count, 0u);
++            }
++        };
++        std::size_t run_first = pending[0], run_count = 1;
++        for (std::size_t i = 1; i < pending.size(); i++) {
++            const u32 idx = pending[i];
++            const u32 prev = state[idx - 1], cur = state[idx];
++            const bool next_page = idx == run_first + run_count;
++            const bool same = (cur & 3u) == (prev & 3u) &&
++                              (cur == 0 ? prev == 0 : prev != 0 && (cur >> 2) == (prev >> 2) + 1);
++            if (next_page && same) {
++                run_count++;
++            } else {
++                apply(run_first, run_count);
++                run_first = idx;
++                run_count = 1;
++            }
++        }
++        apply(run_first, run_count);
++        pending.clear();
++    }
++
++    void Sync(std::size_t idx, u8* write, u8* read) {
++        off_t offset = 0;
++        int prot = PROT_NONE;
++        const u32 want = ViewState(write, read, offset, prot);
++        u32& have = state[idx];
++        if (have == want) {
++            return;
++        }
++        if (g_fastmem_batch_depth > 0) {
++            have = want;
++            pending.push_back(static_cast<u32>(idx));
++            if (!queued) {
++                queued = true;
++                g_fastmem_batched.push_back(this);
++            }
++            return;
++        }
++        u8* const addr = base + idx * kHostPage;
++        if (want == 0) {
++            mmap(addr, kHostPage, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
++                 -1, 0);
++        } else if (have != 0 && (have >> 2) == (want >> 2)) {
++            mprotect(addr, kHostPage, prot);
++        } else if (mmap(addr, kHostPage, prot, MAP_FIXED | MAP_SHARED, g_guest_ram.fd, offset) ==
++                   MAP_FAILED) {
++            LOG_ERROR(HW_Memory, "fastmem: mapping page {:05X} failed ({})", idx, errno);
++            mmap(addr, kHostPage, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
++                 -1, 0);
++            have = 0;
++            return;
++        }
++        have = want;
++    }
++};
++
++void SyncFastmemPage(FastmemView* view, std::size_t idx, u8* write, u8* read) {
++    view->Sync(idx, write, read);
++}
++
++/// Collects fastmem view changes made in its scope and applies them at its end.
++struct FastmemBatch {
++    FastmemBatch() {
++        g_fastmem_batch_depth++;
++    }
++    ~FastmemBatch() {
++        if (--g_fastmem_batch_depth == 0) {
++            for (FastmemView* view : g_fastmem_batched) {
++                view->FlushRun();
++                view->queued = false;
++            }
++            g_fastmem_batched.clear();
++        }
++    }
++    FastmemBatch(const FastmemBatch&) = delete;
++    FastmemBatch& operator=(const FastmemBatch&) = delete;
++};
++
++void PageTable::AttachFastmem(std::shared_ptr<FastmemView> view) {
++    fastmem_view = std::move(view);
++    pointers.fastmem = fastmem_view.get();
++    ResyncFastmem();
++}
++
++void PageTable::ResyncFastmem() {
++    if (!pointers.fastmem) {
++        return;
++    }
++    FastmemBatch batch;
++    for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
++        pointers.fastmem->Sync(i, pointers.raw[i], pointers.read_raw[i]);
++    }
+ }
+ 
+ class RasterizerCacheMarker {
+@@ -110,10 +290,59 @@ class MemorySystem::Impl {
+ public:
+     // Visual Studio would try to allocate these on compile time
+     // if they are std::array which would exceed the memory limit.
+-    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);
+-    std::unique_ptr<u8[]> vram = std::make_unique<u8[]>(Memory::VRAM_SIZE);
+-    std::unique_ptr<u8[]> n3ds_extra_ram = std::make_unique<u8[]>(Memory::N3DS_EXTRA_RAM_SIZE);
+-    std::unique_ptr<u8[]> dsp_ram = std::make_unique<u8[]>(Memory::DSP_RAM_SIZE);
++    // GammaOS: all guest RAM in one shared mapping of a memfd (zero-filled, committed on
++    // first touch), so fastmem views can map its pages again (see FastmemView).
++    struct RamBlock {
++        RamBlock() {
++            const int fd = static_cast<int>(syscall(SYS_memfd_create, "azahar-guest-ram", 0));
++            void* p = MAP_FAILED;
++            if (fd >= 0 && ftruncate(fd, static_cast<off_t>(kTotal)) == 0) {
++                p = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            }
++            if (p == MAP_FAILED) {
++                if (fd >= 0) {
++                    close(fd);
++                }
++                p = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
++                         -1, 0);
++                ASSERT_MSG(p != MAP_FAILED, "guest RAM allocation failed");
++                LOG_WARNING(HW_Memory, "guest RAM: no memfd, fastmem off");
++                g_guest_ram = GuestRam{-1, static_cast<u8*>(p), kTotal};
++            } else {
++                g_guest_ram = GuestRam{fd, static_cast<u8*>(p), kTotal};
++            }
++            base = static_cast<u8*>(p);
++        }
++        ~RamBlock() {
++            munmap(base, kTotal);
++            if (g_guest_ram.base == base) {
++                if (g_guest_ram.fd >= 0) {
++                    close(g_guest_ram.fd);
++                }
++                g_guest_ram = GuestRam{};
++            }
++        }
++        RamBlock(const RamBlock&) = delete;
++        RamBlock& operator=(const RamBlock&) = delete;
++
++        static constexpr std::size_t kFcram = 0;
++        static constexpr std::size_t kVram = kFcram + Memory::FCRAM_N3DS_SIZE;
++        static constexpr std::size_t kN3ds = kVram + Memory::VRAM_SIZE;
++        static constexpr std::size_t kDsp = kN3ds + Memory::N3DS_EXTRA_RAM_SIZE;
++        static constexpr std::size_t kTotal = kDsp + Memory::DSP_RAM_SIZE;
++        u8* base = nullptr;
++    };
++    struct RamRegion {
++        u8* ptr;
++        u8* get() const {
++            return ptr;
++        }
++    };
++    RamBlock ram;
++    RamRegion fcram{ram.base + RamBlock::kFcram};
++    RamRegion vram{ram.base + RamBlock::kVram};
++    RamRegion n3ds_extra_ram{ram.base + RamBlock::kN3ds};
++    RamRegion dsp_ram{ram.base + RamBlock::kDsp};
+ 
+     Core::System& system;
+     std::shared_ptr<PageTable> current_page_table = nullptr;
+@@ -461,6 +690,7 @@ void MemorySystem::RegisterWatchpoint(const Kernel::Process& process, VAddr addr
+             case PageType::RasterizerCachedMemory:
+                 mem = GetPointerForRasterizerCache(page_base);
+                 type = PageType::RasterizerCachedMemoryWatchpoint;
++                page_table.SetReadPointer(page_index, nullptr);
+                 break;
+             default:
+                 LOG_ERROR(HW_Memory, "Cannot get pointer to register watchpoint for page 0x{:08X}",
+@@ -526,6 +756,7 @@ void MemorySystem::MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef
+                                      FlushMode::FlushAndInvalidate);
+     }
+ 
++    FastmemBatch batch;
+     u32 end = base + size;
+     while (base != end) {
+         ASSERT_MSG(base < PAGE_TABLE_NUM_ENTRIES, "out of range mapping at {:08X}", base);
+@@ -1008,6 +1239,7 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
+     if (start == 0) {
+         return;
+     }
++    FastmemBatch batch;
+ 
+     u32 num_pages = ((start + size - 1) >> CITRA_PAGE_BITS) - (start >> CITRA_PAGE_BITS) + 1;
+     PAddr paddr = start;
+@@ -1031,6 +1263,13 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
+                                         ? PageType::RasterizerCachedMemory
+                                         : PageType::RasterizerCachedMemoryWatchpoint;
+                         page_table->pointers[vaddr >> CITRA_PAGE_BITS] = nullptr;
++                        // A newly cached page holds no GPU-modified data yet: JIT reads stay
++                        // direct until the rasterizer marks part of it dirty.
++                        if (page_type == PageType::RasterizerCachedMemory) {
++                            page_table->SetReadPointer(
++                                vaddr >> CITRA_PAGE_BITS,
++                                GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK).GetPtr());
++                        }
+                         break;
+                     default:
+                         UNREACHABLE();
+@@ -1063,20 +1302,40 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
+     }
+ }
+ 
++u8* MemorySystem::GetFastmemBase(PageTable& page_table) {
++    if (g_guest_ram.fd < 0) {
++        return nullptr;
++    }
++    if (!page_table.fastmem_view) {
++        auto view = std::make_shared<FastmemView>();
++        if (!view->base) {
++            LOG_WARNING(HW_Memory, "fastmem: no room for a 4 GB view");
++            return nullptr;
++        }
++        page_table.AttachFastmem(std::move(view));
++    }
++    return page_table.fastmem_view->base;
++}
++
+ void MemorySystem::RasterizerMarkPageReadable(PAddr paddr, bool readable) {
+     paddr &= ~CITRA_PAGE_MASK;
+     if (paddr == 0) {
+         return;
+     }
++    FastmemBatch batch;
+     for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
+         const std::size_t index = vaddr >> CITRA_PAGE_BITS;
+         for (auto& page_table : impl->page_table_list) {
+             if (page_table->attributes[index] != PageType::RasterizerCachedMemory) {
+                 continue;
+             }
++            page_table->SetReadPointer(
++                index,
++                readable ? GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK).GetPtr() : nullptr);
+         }
+     }
+ }
++
+ u8 MemorySystem::Read8(const VAddr addr) {
+     return Read<u8>(impl->current_page_table, addr);
+ }
+diff --git a/src/core/memory.h b/src/core/memory.h
+index bbc7651..6a1554a 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -58,6 +58,12 @@ enum class PageType : u8 {
+  * fetching requirements when accessing. In the usual case of an access to regular memory, it only
+  * requires an indexed fetch and a check for NULL.
+  */
++/// GammaOS fastmem: a 4 GB host view of one page table's guest address space (memory.cpp).
++struct FastmemView;
++/// Makes the view's page `idx` match its table entry: read-write when it has a write pointer,
++/// read-only with only a read pointer, no access otherwise.
++void SyncFastmemPage(FastmemView* view, std::size_t idx, u8* write, u8* read);
++
+ struct PageTable {
+     /**
+      * Array of memory pointers backing each page. An entry can only be non-null if the
+@@ -75,6 +81,10 @@ struct PageTable {
+                 pointers.raw[idx] = value.GetPtr();
+                 pointers.read_raw[idx] = pointers.raw[idx];
+                 pointers.refs[idx] = std::move(value);
++                if (pointers.fastmem) {
++                    SyncFastmemPage(pointers.fastmem, idx, pointers.raw[idx],
++                                    pointers.read_raw[idx]);
++                }
+                 return *this;
+             }
+ 
+@@ -103,6 +113,7 @@ struct PageTable {
+         // directly follow `raw` (the JIT finds the write table at a fixed distance below it).
+         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> read_raw;
+         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
++        FastmemView* fastmem = nullptr;
+         friend struct PageTable;
+     };
+ 
+@@ -122,6 +133,20 @@ struct PageTable {
+         return pointers.read_raw;
+     }
+ 
++    /// Sets the pointer JIT reads use for page `idx` (see Pointers::read_raw).
++    void SetReadPointer(std::size_t idx, u8* ptr) {
++        pointers.read_raw[idx] = ptr;
++        if (pointers.fastmem) {
++            SyncFastmemPage(pointers.fastmem, idx, pointers.raw[idx], ptr);
++        }
++    }
++
++    /// GammaOS fastmem: the view of this table, created by MemorySystem::GetFastmemBase.
++    std::shared_ptr<FastmemView> fastmem_view;
++    void AttachFastmem(std::shared_ptr<FastmemView> view);
++    /// Brings every page of the view in line with the table (after a bulk change).
++    void ResyncFastmem();
++
+     /// Distance in bytes from the read table down to the write (main) table.
+     static constexpr u32 ReadTableDistance() {
+         return static_cast<u32>(sizeof(Pointers::raw));
+@@ -155,6 +180,7 @@ private:
+             pointers.raw[i] = pointers.refs[i].GetPtr();
+             pointers.read_raw[i] = pointers.raw[i];
+         }
++        ResyncFastmem();
+     }
+     friend class boost::serialization::access;
+ };
+@@ -680,6 +706,11 @@ public:
+     /// while no GPU-modified surface data overlaps the page).
+     void RasterizerMarkPageReadable(PAddr paddr, bool readable);
+ 
++    /// GammaOS fastmem: the base of a 4 GB host view of `page_table`'s guest address space for
++    /// the JIT (created on first use and kept in sync with the table), or null when guest
++    /// memory cannot be mapped twice.
++    u8* GetFastmemBase(PageTable& page_table);
++
+     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
+     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
+ 

@@ -1,0 +1,604 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: JIT warm-up from saved block lists
+
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp
+index 6b38c41..b9f9624 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -72,6 +72,28 @@ struct Jit::Impl final {
+         HaltExecution(HaltReason::CacheInvalidation);
+     }
+ 
++    std::vector<std::uint64_t> GetCompiledBlockLocations() const {
++        return current_address_space.GetBlockLocations();
++    }
++
++    std::vector<std::uint64_t> GetCompiledBlockLocationsSince(std::size_t& cursor, std::uint64_t& generation) const {
++        return current_address_space.GetBlockLocationsSince(cursor, generation);
++    }
++
++    std::size_t PrecompileBlocks(const std::vector<std::uint64_t>& locations) {
++        ASSERT(!jit_interface->is_executing);
++        std::size_t compiled = 0;
++        for (const std::uint64_t value : locations) {
++            const IR::LocationDescriptor descriptor{value};
++            if (current_address_space.Get(descriptor)) {
++                continue;
++            }
++            current_address_space.GetOrEmit(descriptor);
++            compiled++;
++        }
++        return compiled;
++    }
++
+     void Reset() {
+         current_state = {};
+     }
+@@ -188,6 +210,18 @@ void Jit::Reset() {
+     impl->Reset();
+ }
+ 
++std::vector<std::uint64_t> Jit::GetCompiledBlockLocations() const {
++    return impl->GetCompiledBlockLocations();
++}
++
++std::vector<std::uint64_t> Jit::GetCompiledBlockLocationsSince(std::size_t& cursor, std::uint64_t& generation) const {
++    return impl->GetCompiledBlockLocationsSince(cursor, generation);
++}
++
++std::size_t Jit::PrecompileBlocks(const std::vector<std::uint64_t>& locations) {
++    return impl->PrecompileBlocks(locations);
++}
++
+ void Jit::HaltExecution(HaltReason hr) {
+     impl->HaltExecution(hr);
+ }
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae77..21c6db3 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+@@ -90,6 +90,8 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+ }
+ 
+ void AddressSpace::ClearCache() {
++    emit_order.clear();
++    clear_generation++;
+     block_entries.clear();
+     reverse_block_entries.clear();
+     block_infos.clear();
+@@ -117,6 +119,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+ 
+     ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
++    emit_order.push_back(block.Location().Value());
+     ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
+     ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
+ 
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
+index 835566b..d6dccf1 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
+@@ -5,7 +5,10 @@
+ 
+ #pragma once
+ 
++#include <memory>
++
+ #include <map>
++#include <vector>
+ #include <optional>
+ 
+ #include <mcl/stdint.hpp>
+@@ -39,6 +42,37 @@ public:
+ 
+     CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+ 
++    /// Raw location descriptors of all compiled blocks, in the order they were first
++    /// compiled (oldest first), so a warm-up can compile the earliest needed first.
++    std::vector<u64> GetBlockLocations() const {
++        std::vector<u64> out;
++        out.reserve(block_entries.size());
++        for (const u64 value : emit_order) {
++            if (block_entries.contains(IR::LocationDescriptor{value})) {
++                out.push_back(value);
++            }
++        }
++    }
++    /// GammaOS: the blocks first compiled since a previous call, for a cheap periodic save.
++    /// `cursor` is the position in the compile order reached last time and `generation` the
++    /// cache generation it belongs to (both start at 0); a cache clear since then starts over.
++    std::vector<u64> GetBlockLocationsSince(std::size_t& cursor, std::uint64_t& generation) const {
++        if (generation != clear_generation || cursor > emit_order.size()) {
++            cursor = 0;
++            generation = clear_generation;
++        }
++        std::vector<u64> out;
++        out.reserve(emit_order.size() - cursor);
++        for (std::size_t i = cursor; i < emit_order.size(); i++) {
++            if (block_entries.contains(IR::LocationDescriptor{emit_order[i]})) {
++                out.push_back(emit_order[i]);
++            }
++        }
++        cursor = emit_order.size();
++        return out;
++    }
++
++
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+ 
+     void ClearCache();
+@@ -76,6 +110,8 @@ protected:
+     // A IR::LocationDescriptor will have one current CodePtr.
+     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
+     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
++    std::vector<u64> emit_order;   // first-compile order (may hold invalidated entries)
++    std::uint64_t clear_generation = 1;   // bumped by every ClearCache
+     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
+     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
+     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+diff --git a/externals/dynarmic/src/dynarmic/interface/A32/a32.h b/externals/dynarmic/src/dynarmic/interface/A32/a32.h
+index e1c5b40..41e3726 100644
+--- a/externals/dynarmic/src/dynarmic/interface/A32/a32.h
++++ b/externals/dynarmic/src/dynarmic/interface/A32/a32.h
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "dynarmic/interface/A32/config.h"
+@@ -47,6 +48,23 @@ public:
+      */
+     void InvalidateCacheRange(std::uint32_t start_address, std::size_t length);
+ 
++    /**
++     * Location descriptors (raw values) of every block currently compiled.
++     * Used to warm the cache of a later session. Not callable while executing.
++     */
++    std::vector<std::uint64_t> GetCompiledBlockLocations() const;
++
++    /// GammaOS: the compiled blocks first compiled since the previous call (see the arm64
++    /// AddressSpace::GetBlockLocationsSince); both values start at 0.
++    std::vector<std::uint64_t> GetCompiledBlockLocationsSince(std::size_t& cursor, std::uint64_t& generation) const;
++
++    /**
++     * Compiles the given blocks now (reading guest code through the usual callbacks), as
++     * execution would on first use. Returns how many were newly compiled.
++     * Not callable while executing.
++     */
++    std::size_t PrecompileBlocks(const std::vector<std::uint64_t>& locations);
++
+     /**
+      * Reset CPU state to state at startup. Does not clear code cache.
+      * Cannot be called from a callback.
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 2e040e4..5cd937b 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -598,6 +598,9 @@ struct Values {
+     SwitchableSetting<LayoutOption> layout_option{LayoutOption::Default, Keys::layout_option};
+     SwitchableSetting<bool> swap_screen{false, Keys::swap_screen};
+     SwitchableSetting<bool> upright_screen{false, Keys::upright_screen};
++    // GammaOS tweak: remember the guest code blocks the JIT compiled and compile
++    // them before the first frame of the next boot (and after state loads).
++    bool gammaos_jit_warmup = false;
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 216b409..7386e3e 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -1,12 +1,20 @@
++#include <cstdio>
+ // Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include "common/arch.h"
+ #include <csignal>
+ #include <cstring>
++#include <algorithm>
++#include <array>
++#include <unordered_map>
++#include <vector>
++#include <sys/system_properties.h>
+ #include <dynarmic/interface/A32/a32.h>
+ #include <dynarmic/interface/optimization_flags.h>
+ #include "common/assert.h"
++#include "common/gammaos_tweak.h"
+ #include "common/microprofile.h"
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+ #include "core/arm/dynarmic/arm_dynarmic_cp15.h"
+@@ -15,6 +23,7 @@
+ #include "core/arm/exception_handler.h"
+ #include "core/core.h"
+ #include "core/core_timing.h"
++#include "core/loader/loader.h"
+ #ifdef ENABLE_GDBSTUB
+ #include "core/gdbstub/gdbstub.h"
+ #endif
+@@ -374,3 +383,43 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+ }
+ 
+ } // namespace Core
++
++std::vector<u64> Core::ARM_Dynarmic::GetCompiledBlocks() const {
++#if CITRA_ARCH(arm64)
++    if (jit) {
++        return jit->GetCompiledBlockLocations();
++    }
++#endif
++    return {};
++}
++
++std::vector<u64> Core::ARM_Dynarmic::GetCompiledBlocksSince(std::size_t& cursor,
++                                                           u64& generation) const {
++#if CITRA_ARCH(arm64)
++    if (jit) {
++        return jit->GetCompiledBlockLocationsSince(cursor, generation);
++    }
++#endif
++    return {};
++}
++
++std::size_t Core::ARM_Dynarmic::PrecompileBlocks(const std::vector<u64>& locations) {
++#if CITRA_ARCH(arm64)
++    if (!jit || !current_page_table) {
++        return 0;
++    }
++    std::vector<u64> mapped;
++    mapped.reserve(locations.size());
++    for (const u64 location : locations) {
++        const u32 pc = static_cast<u32>(location);
++        const std::size_t page = pc >> Memory::CITRA_PAGE_BITS;
++        if (page < current_page_table->attributes.size() &&
++            current_page_table->attributes[page] == Memory::PageType::Memory) {
++            mapped.push_back(location);
++        }
++    }
++    return jit->PrecompileBlocks(mapped);
++#else
++    return 0;
++#endif
++}
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.h b/src/core/arm/dynarmic/arm_dynarmic.h
+index bde9956..7d3fd62 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.h
++++ b/src/core/arm/dynarmic/arm_dynarmic.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <map>
++#include <vector>
+ #include <memory>
+ #include <dynarmic/interface/A32/a32.h>
+ #include "common/common_types.h"
+@@ -25,6 +26,13 @@ class System;
+ 
+ class ARM_Dynarmic final : public ARM_Interface {
+ public:
++    /// GammaOS JIT warm-up: compiled block locations of the current JIT
++    std::vector<u64> GetCompiledBlocks() const;
++    /// The blocks first compiled since the previous call with the same cursor (start both at 0).
++    std::vector<u64> GetCompiledBlocksSince(std::size_t& cursor, u64& generation) const;
++    /// Compiles the blocks whose code page is mapped now; returns how many were compiled
++    std::size_t PrecompileBlocks(const std::vector<u64>& locations);
++
+     explicit ARM_Dynarmic(Core::System& system_, Memory::MemorySystem& memory_, u32 core_id_,
+                           std::shared_ptr<Core::Timing::Timer> timer,
+                           Core::ExclusiveMonitor& exclusive_monitor_);
+@@ -63,6 +71,7 @@ public:
+ protected:
+     std::shared_ptr<Memory::PageTable> GetPageTable() const override;
+ 
++
+ private:
+     void ServeBreak(int signal);
+ 
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 5055607..67c125f 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -1,3 +1,8 @@
++#include <cerrno>
++#include <cstdio>
++#include <sched.h>
++#include <unistd.h>
++#include <sys/system_properties.h>
+ // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+@@ -9,6 +14,7 @@
+ #include "audio_core/hle/hle.h"
+ #include "audio_core/lle/lle.h"
+ #include "common/arch.h"
++#include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
+ #include "common/scope_exit.h"
+ #include "common/settings.h"
+@@ -28,6 +34,10 @@
+ #endif
+ #include "core/cheats/cheats.h"
+ #include "core/core.h"
++#include "core/arm/dynarmic/arm_dynarmic.h"
++#include <algorithm>
++#include <array>
++#include <chrono>
+ #include "core/core_timing.h"
+ #include "core/dumping/backend.h"
+ #include "core/file_sys/ncch_container.h"
+@@ -1063,3 +1073,235 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
+ SERIALIZE_IMPL(System)
+ 
+ } // namespace Core
++
++namespace Core {
++
++namespace {
++std::string GammaJitPath(u64 title_id, u32 core) {
++    // The list holds block start locations, which depend on the translation options that move
++    // block boundaries (jit_cond_branch, jit_cond_mov, read the same way as MakeJit does): a list
++    // made with other options would precompile blocks the game no longer enters, so each option
++    // set keeps its own list (no suffix with both off, the lists made before the options).
++    static const std::string tag = [] {
++        const bool cond_branch =
++            Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_cond_branch");
++        const bool cond_mov =
++            Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_cond_mov");
++        return (cond_branch || cond_mov)
++                   ? fmt::format("_t{}{}", cond_branch ? 1 : 0, cond_mov ? 1 : 0)
++                   : std::string{};
++    }();
++    return fmt::format("{}jit/{:016X}_core{}{}.bin",
++                       FileUtil::GetUserPath(FileUtil::UserPath::UserDir), title_id, core, tag);
++}
++
++std::vector<u64> GammaJitRead(const std::string& path) {
++    std::vector<u64> list;
++    FileUtil::IOFile f(path, "rb");
++    if (!f.IsOpen()) {
++        return list;
++    }
++    const u64 size = f.GetSize();
++    list.resize(size / sizeof(u64));
++    if (!list.empty() && f.ReadBytes(list.data(), list.size() * sizeof(u64)) != list.size() * sizeof(u64)) {
++        list.clear();
++    }
++    return list;
++}
++} // namespace
++
++void System::GammaJitWarm(bool after_load) {
++    gamma_jit_pending.clear();
++    gamma_jit_pending_pos.clear();
++    if (!Settings::values.gammaos_jit_warmup || !app_loader) {
++        return;
++    }
++    u64 title_id{};
++    app_loader->ReadProgramId(title_id);
++    gamma_jit_pending.resize(cpu_cores.size());
++    gamma_jit_pending_pos.assign(cpu_cores.size(), 0);
++    // Compile the earliest part (first-compile order) now, the rest in frame idle time.
++    // persist.gammaos.azahar_nano.jit_warm_sync_ms: how long to compile before the game runs
++    // at boot (behind the loading screen); jit_warm_load_ms: after a save state load, where
++    // the game is frozen meanwhile (the full boot budget held loads for 2.4 s).
++    static const auto boot_budget = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.jit_warm_sync_ms", v);
++        return std::chrono::milliseconds(v[0] ? atoi(v) : 2000);
++    }();
++    static const auto load_budget = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.jit_warm_load_ms", v);
++        return std::chrono::milliseconds(v[0] ? atoi(v) : 150);
++    }();
++    const auto sync_budget = after_load ? load_budget : boot_budget;
++    for (u32 i = 0; i < static_cast<u32>(cpu_cores.size()); i++) {
++        auto* dyn = dynamic_cast<ARM_Dynarmic*>(cpu_cores[i].get());
++        if (!dyn) {
++            continue;
++        }
++        gamma_jit_pending[i] = GammaJitRead(GammaJitPath(title_id, i));
++        // Only blocks in the title's main code segment: that code is the same in every
++        // session. Code loaded at run time (CRO modules) can sit at other addresses next time,
++        // and compiling whatever is there now trips Dynarmic's emitter (Pokemon Sun aborted
++        // with the saved blocks of its MovieLib module).
++        if (const auto process = kernel->GetCurrentProcess(); process && process->codeset) {
++            const auto& code = process->codeset->CodeSegment();
++            const u64 begin = code.addr, end = u64{code.addr} + code.size;
++            auto& l = gamma_jit_pending[i];
++            const std::size_t before = l.size();
++            std::erase_if(l, [&](u64 location) {
++                const u64 pc = static_cast<u32>(location);
++                return pc < begin || pc >= end;
++            });
++            if (l.size() != before) {
++                LOG_INFO(Core, "JIT warm-up core {}: {} saved blocks outside the code segment "
++                               "{:08X}-{:08X} skipped",
++                         i, before - l.size(), begin, end);
++            }
++        } else {
++            gamma_jit_pending[i].clear();
++        }
++        const auto& list = gamma_jit_pending[i];
++        if (list.empty()) {
++            continue;
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        std::size_t pos = 0, compiled = 0;
++        constexpr std::size_t chunk = 256;
++        while (pos < list.size() && std::chrono::steady_clock::now() - t0 < sync_budget) {
++            const std::size_t end = std::min(list.size(), pos + chunk);
++            compiled += dyn->PrecompileBlocks(std::vector<u64>(list.begin() + pos, list.begin() + end));
++            pos = end;
++        }
++        gamma_jit_pending_pos[i] = pos;
++        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        LOG_INFO(Core, "JIT warm-up core {}: {} blocks compiled in {:.0f} ms before running, {} left "
++                       "for idle time ({} saved)",
++                 i, compiled, ms, list.size() - pos, list.size());
++    }
++}
++
++void System::GammaJitWarmStep(std::chrono::steady_clock::time_point until) {
++    for (u32 i = 0; i < static_cast<u32>(gamma_jit_pending.size()); i++) {
++        auto& list = gamma_jit_pending[i];
++        auto& pos = gamma_jit_pending_pos[i];
++        if (pos >= list.size()) {
++            continue;
++        }
++        auto* dyn = i < cpu_cores.size() ? dynamic_cast<ARM_Dynarmic*>(cpu_cores[i].get()) : nullptr;
++        if (!dyn) {
++            continue;
++        }
++        // Small chunks: the step runs in the wait before a present and must not overrun it.
++        constexpr std::size_t chunk = 2;
++        while (pos < list.size() && std::chrono::steady_clock::now() < until) {
++            const std::size_t end = std::min(list.size(), pos + chunk);
++            dyn->PrecompileBlocks(std::vector<u64>(list.begin() + pos, list.begin() + end));
++            pos = end;
++        }
++        if (pos >= list.size()) {
++            LOG_INFO(Core, "JIT warm-up core {}: all {} saved blocks ready", i, list.size());
++            list.clear();
++            list.shrink_to_fit();
++            pos = 0;
++        }
++    }
++}
++
++namespace {
++// One writer of the warm-up files at a time (the periodic background save and the exit save).
++std::mutex gamma_jit_save_mutex;
++std::atomic<bool> gamma_jit_save_busy{false};
++// Incremental collection for the periodic save: compile order position and cache generation
++// reached per core (the emulation thread only).
++std::array<std::size_t, 4> gamma_jit_cursor{};
++std::array<u64, 4> gamma_jit_generation{};
++
++// Keeps the saved order and appends the blocks the file does not have yet.
++void GammaJitMerge(const std::string& path, u32 core, const std::vector<u64>& current) {
++    if (current.empty()) {
++        return;
++    }
++    auto list = GammaJitRead(path);
++    const std::size_t saved_size = list.size();
++    std::vector<u64> known(list);
++    std::sort(known.begin(), known.end());
++    for (const u64 v : current) {
++        if (!std::binary_search(known.begin(), known.end(), v)) {
++            list.push_back(v);
++        }
++    }
++    if (list.size() == saved_size) {
++        return; // nothing new
++    }
++    const std::string tmp = path + ".tmp";
++    {
++        FileUtil::IOFile f(tmp, "wb");
++        if (!f.IsOpen() ||
++            f.WriteBytes(list.data(), list.size() * sizeof(u64)) != list.size() * sizeof(u64)) {
++            return;
++        }
++    }
++    FileUtil::Rename(tmp, path);
++    LOG_INFO(Core, "JIT warm-up core {}: saved {} blocks", core, list.size());
++}
++} // namespace
++
++void System::GammaJitSave(bool background) {
++    if (!Settings::values.gammaos_jit_warmup || !app_loader) {
++        return;
++    }
++    u64 title_id{};
++    app_loader->ReadProgramId(title_id);
++
++    // GammaOS: the periodic save (every 30 s) took 10 to 15 ms of the emulation thread (the
++    // full block list, then the file read, sort, merge and write), one long frame each time.
++    // In the background mode the emulation thread only collects the blocks compiled since the
++    // last save; a worker thread merges and writes them.
++    // persist.gammaos.azahar_nano.jit_save_bg=0 keeps the save on the emulation thread.
++    static const bool bg_save =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_save_bg");
++    if (background && bg_save) {
++        if (gamma_jit_save_busy.exchange(true)) {
++            return; // the previous save is still writing: try again next time
++        }
++        std::vector<std::pair<u32, std::vector<u64>>> fresh;
++        for (u32 i = 0; i < static_cast<u32>(cpu_cores.size()) && i < gamma_jit_cursor.size();
++             i++) {
++            auto* dyn = dynamic_cast<ARM_Dynarmic*>(cpu_cores[i].get());
++            if (!dyn) {
++                continue;
++            }
++            auto blocks = dyn->GetCompiledBlocksSince(gamma_jit_cursor[i], gamma_jit_generation[i]);
++            if (!blocks.empty()) {
++                fresh.emplace_back(i, std::move(blocks));
++            }
++        }
++        if (fresh.empty()) {
++            gamma_jit_save_busy = false;
++            return;
++        }
++        std::thread([title_id, fresh = std::move(fresh)] {
++            std::scoped_lock lock{gamma_jit_save_mutex};
++            FileUtil::CreateFullPath(GammaJitPath(title_id, 0));
++            for (const auto& [core, blocks] : fresh) {
++                GammaJitMerge(GammaJitPath(title_id, core), core, blocks);
++            }
++            gamma_jit_save_busy = false;
++        }).detach();
++        return;
++    }
++
++    std::scoped_lock lock{gamma_jit_save_mutex};
++    FileUtil::CreateFullPath(GammaJitPath(title_id, 0));
++    for (u32 i = 0; i < static_cast<u32>(cpu_cores.size()); i++) {
++        auto* dyn = dynamic_cast<ARM_Dynarmic*>(cpu_cores[i].get());
++        if (!dyn) {
++            continue;
++        }
++        GammaJitMerge(GammaJitPath(title_id, i), i, dyn->GetCompiledBlocks()); // first-compile order
++    }
++}
++
++} // namespace Core
+diff --git a/src/core/core.h b/src/core/core.h
+index d412e8d..249dd3d 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -7,6 +7,8 @@
+ #include <atomic>
+ #include <chrono>
+ #include <memory>
++#include <thread>
++#include <unordered_map>
+ #include <mutex>
+ #include <string>
+ #include <boost/optional.hpp>
+@@ -240,6 +242,13 @@ public:
+         return *cpu_cores[core_id];
+     };
+ 
++    /// GammaOS JIT warm-up: compile the blocks saved by earlier sessions (all cores)
++    void GammaJitWarm(bool after_load = false);
++    /// GammaOS JIT warm-up: merge the currently compiled blocks into the saved lists
++    void GammaJitSave(bool background = false);
++    /// GammaOS JIT warm-up: compile pending saved blocks until the given time (called
++    /// from the frame pacer's idle wait, never while the JIT executes)
++    void GammaJitWarmStep(std::chrono::steady_clock::time_point until);
+     [[nodiscard]] u32 GetNumCores() const {
+         return static_cast<u32>(cpu_cores.size());
+     }
+@@ -491,6 +500,9 @@ private:
+ 
+     /// ARM11 CPU core
+     std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
++    // GammaOS JIT warm-up: saved blocks still to compile, per core, oldest first
++    std::vector<std::vector<u64>> gamma_jit_pending;
++    std::vector<std::size_t> gamma_jit_pending_pos;
+     ARM_Interface* running_core = nullptr;
+ 
+     /// DSP core

@@ -1,0 +1,730 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: dynarmic block, branch and link stub codegen
+
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 64c4641..9d264a1 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -171,10 +171,11 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         : AddressSpace(ApplyFastDispatchBits(conf))
+         , conf(conf) {
+     EmitPrelude();
++    far_code = conf.far_code;
+ }
+ 
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.cond_branch_terminal, conf.cond_select_mov, conf.cond_ldr_pc_terminal, conf.superblock_forward_b});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+@@ -188,7 +189,10 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         Optimization::DeadCodeElimination(ir_block);
+     }
+     Optimization::IdentityRemovalPass(ir_block);
++#ifndef NDEBUG
++    // GammaOS: the IR self-check only asserts; release builds skip its per-block map building.
+     Optimization::VerificationPass(ir_block);
++#endif
+ 
+     return ir_block;
+ }
+@@ -452,6 +456,9 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .coprocessors = conf.coprocessors,
+ 
+         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
++
++        .rsb_scheduled = conf.rsb_scheduled,
++        .link_stubs = conf.link_stubs,
+     };
+ }
+ 
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+index e279ba8..6eb3b08 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.cpp
+@@ -99,6 +99,7 @@ void AddressSpace::ClearCache() {
+     block_infos.clear();
+     block_references.clear();
+     code.set_offset(prelude_info.end_of_prelude);
++    far_segment = -1;
+ }
+ 
+ void AddressSpace::DumpDisassembly() const {
+@@ -111,14 +112,55 @@ size_t AddressSpace::GetRemainingSize() {
+     return code_cache_size - static_cast<size_t>(code.offset());
+ }
+ 
++bool AddressSpace::FarCodeReserve(size_t ir_size) {
++    // A generous bound on either part of one block, body or deferred code (the largest IR
++    // instructions emit a few dozen host instructions).
++    const std::ptrdiff_t need = static_cast<std::ptrdiff_t>(ir_size + 16) * 160;
++    const auto align = [](std::ptrdiff_t o) { return (o + 63) & ~std::ptrdiff_t{63}; };
++    if (need > far_segment_size - far_body_size) {
++        // Too long for a segment (the translator does not bound block length): emitted inline,
++        // past the current segment, and the next block opens a new one behind it.
++        std::ptrdiff_t next = align(far_segment < 0 ? code.offset() : far_segment + far_segment_size);
++        if (next + 2 * need + 1024 * 1024 > static_cast<std::ptrdiff_t>(code_cache_size)) {
++            ClearCache();
++            next = align(code.offset());
++        }
++        code.set_offset(next);
++        far_segment = -1;
++        return false;
++    }
++    if (far_segment >= 0 && code.offset() + need <= far_segment + far_body_size &&
++        far_offset + need <= far_segment + far_segment_size) {
++        return true;
++    }
++    std::ptrdiff_t next = align(far_segment < 0 ? code.offset() : far_segment + far_segment_size);
++    if (next + far_segment_size + 1024 * 1024 > static_cast<std::ptrdiff_t>(code_cache_size)) {
++        ClearCache();
++        next = align(code.offset());
++    }
++    far_segment = next;
++    far_offset = next + far_body_size;
++    code.set_offset(next);
++    return true;
++}
++
+ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+-    if (GetRemainingSize() < 1024 * 1024) {
++    bool use_far = false;
++    if (far_code) {
++        use_far = FarCodeReserve(block.size());
++    } else if (GetRemainingSize() < 1024 * 1024) {
+         ClearCache();
+     }
+ 
+     UnprotectCodeMemory();
+ 
+-    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
++    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager,
++                                            use_far ? &far_offset : nullptr);
++    if (use_far) {
++        ASSERT_MSG(code.offset() <= far_segment + far_body_size &&
++                       far_offset <= far_segment + far_segment_size,
++                   "far code segment overflow");
++    }
+ 
+     ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
+     emit_order.push_back(block.Location().Value());
+@@ -129,6 +171,9 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     RelinkForDescriptor(block.Location(), block_info.entry_point);
+ 
+     mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++    if (block_info.far_size) {
++        mem.invalidate(reinterpret_cast<u32*>(block_info.far_entry), block_info.far_size);
++    }
+     ProtectCodeMemory();
+ 
+     RegisterNewBasicBlock(block, block_info);
+@@ -280,7 +325,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+     using namespace oaknut;
+     using namespace oaknut::util;
+ 
+-    for (auto [ptr_offset, type] : block_relocations_list) {
++    for (auto [ptr_offset, type, stub_offset] : block_relocations_list) {
+         CodeGenerator c{mem.ptr(), mem.ptr()};
+         c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+ 
+@@ -288,6 +333,8 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+         case BlockRelocationType::Branch:
+             if (target_ptr) {
+                 c.B((void*)target_ptr);
++            } else if (stub_offset) {
++                c.B((void*)(entry_point + stub_offset));
+             } else {
+                 c.NOP();
+             }
+@@ -315,6 +362,9 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
+             }
+ 
+             mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++            if (block_info.far_size) {
++                mem.invalidate(reinterpret_cast<u32*>(block_info.far_entry), block_info.far_size);
++            }
+         }
+     }
+ }
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
+index 1a6ebb4..77604a9 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/address_space.h
+@@ -133,6 +133,10 @@ protected:
+     }
+ 
+     size_t GetRemainingSize();
++    /// GammaOS far code: makes room for a block of `ir_size` IR instructions in the current
++    /// segment, opening the next one (or clearing the cache) when it does not fit. False when
++    /// the block is too long for a segment and has to be emitted inline.
++    bool FarCodeReserve(size_t ir_size);
+     EmittedBlockInfo Emit(IR::Block ir_block);
+     void Link(EmittedBlockInfo& block);
+     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+@@ -144,6 +148,16 @@ protected:
+     oaknut::CodeBlock mem;
+     oaknut::CodeGenerator code;
+ 
++    // GammaOS far code (set by the frontend address space before the first block): the cache
++    // after the prelude is cut into segments of far_segment_size bytes; block bodies fill the
++    // first far_body_size bytes of a segment and their deferred code the rest, so a conditional
++    // branch from a body reaches its fallback (range 1 MiB) and the bodies stay dense.
++    static constexpr std::ptrdiff_t far_segment_size = 1024 * 1024;
++    static constexpr std::ptrdiff_t far_body_size = 640 * 1024;
++    bool far_code = false;
++    std::ptrdiff_t far_segment = -1;   // offset of the current segment, -1 before the first
++    std::ptrdiff_t far_offset = 0;     // where the next block's deferred code goes
++
+     // A IR::LocationDescriptor will have one current CodePtr.
+     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
+     std::unique_ptr<FastDispatchEntry[]> fast_dispatch_table{
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 1ecb542..eecd79e 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -54,6 +54,23 @@ void EmitIR<IR::Opcode::PushRSB>(oaknut::CodeGenerator& code, EmitContext& ctx,
+     ASSERT(args[0].IsImmediate());
+     const IR::LocationDescriptor target{args[0].GetImmediateU64()};
+ 
++    if (ctx.conf.rsb_scheduled) {
++        // GammaOS: same instructions as below, ordered for an in-order core: the target
++        // constants (two to four MOVs and the linked ADRL) do not depend on the RSB index, so
++        // they fill the load-to-use latency of its LDR instead of waiting behind the
++        // LDR/ADD/AND/STR/ADD chain (on the Cortex-A55, a quarter of the push samples sat on
++        // the instruction right after that LDR). Only scratch registers are written, as before.
++        code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
++        code.MOV(Xscratch0, target.Value());
++        EmitBlockLinkRelocation(code, ctx, target, BlockRelocationType::MoveToScratch1);
++        code.ADD(Wscratch2, Wscratch2, sizeof(RSBEntry));
++        code.AND(Wscratch2, Wscratch2, RSBIndexMask);
++        code.STR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
++        code.ADD(Xscratch2, SP, Xscratch2);
++        code.STP(Xscratch0, Xscratch1, Xscratch2, offsetof(StackLayout, rsb));
++        return;
++    }
++
+     code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+     code.ADD(Wscratch2, Wscratch2, sizeof(RSBEntry));
+     code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+@@ -191,7 +208,7 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t
+     }
+ }
+ 
+-EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
++EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager, std::ptrdiff_t* far_offset) {
+     if (conf.very_verbose_debugging_output) {
+         std::puts(IR::DumpBlock(block).c_str());
+     }
+@@ -258,6 +275,26 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     conf.emit_terminal(code, ctx);
+     code.BRK(0);
+ 
++    if (far_offset && !ctx.deferred_emits.empty()) {
++        // GammaOS: the cold code goes to the far area, so the bodies of the blocks that run sit
++        // next to each other in the instruction cache (and the next-line prefetch after a block
++        // brings in the next block, not its fallbacks). Labels are offsets in the same buffer,
++        // so branches between the two areas resolve as usual; the address space keeps the far
++        // area within the reach of a conditional branch (1 MiB).
++        const std::ptrdiff_t body_end = code.offset();
++        ebi.size = code.xptr<CodePtr>() - ebi.entry_point;
++        code.set_offset(*far_offset);
++        ebi.far_entry = code.xptr<CodePtr>();
++        for (const auto& deferred_emit : ctx.deferred_emits) {
++            deferred_emit();
++        }
++        code.BRK(0);
++        ebi.far_size = code.xptr<CodePtr>() - ebi.far_entry;
++        *far_offset = code.offset();
++        code.set_offset(body_end);
++        return ebi;
++    }
++
+     for (const auto& deferred_emit : ctx.deferred_emits) {
+         deferred_emit();
+     }
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+index 6bb2765..127f0d9 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -96,11 +96,18 @@ enum class BlockRelocationType {
+ struct BlockRelocation {
+     std::ptrdiff_t code_offset;
+     BlockRelocationType type;
++    // GammaOS: for a Branch relocation, the offset (from the block entry) of the cold code to
++    // branch to while the target block does not exist; 0 = fall through as before.
++    std::ptrdiff_t stub_offset = 0;
+ };
+ 
+ struct EmittedBlockInfo {
+     CodePtr entry_point;
+     size_t size;
++    // GammaOS: the block's out-of-line code (memory access fallbacks and the like), when the
++    // address space keeps it apart from the block body (AddressSpace far code); null if inline.
++    CodePtr far_entry = nullptr;
++    size_t far_size = 0;
+     std::vector<Relocation> relocations;
+     tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
+     tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
+@@ -166,9 +173,20 @@ struct EmitConfig {
+ 
+     // Debugging
+     bool very_verbose_debugging_output;
++
++    // GammaOS: emit the return stack buffer push and pop with their independent instructions
++    // (target constants, the guest PC load) between the RSB index load and its first use.
++    bool rsb_scheduled = false;
++
++    // GammaOS: the block link terminals keep only the link slot (and its tick/halt check) in
++    // the block body; the fall-back (store the guest PC, return to the dispatcher) goes to the
++    // block's cold code and the unlinked slot branches there.
++    bool link_stubs = false;
+ };
+ 
+-EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
++/// far_offset: when not null, the deferred (cold) code of the block is written at this offset of
++/// the code buffer instead of right behind the block body, and the offset is moved past it.
++EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager, std::ptrdiff_t* far_offset = nullptr);
+ 
+ template<IR::Opcode op>
+ void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 34e2dac..fcbe304 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -59,12 +59,42 @@ static void EmitSetUpperLocationDescriptor(oaknut::CodeGenerator& code, EmitCont
+     }
+ }
+ 
++// GammaOS: a block link whose fall-back lives in the block's cold code. The body holds the one
++// instruction link slot (B target once the target block exists, B stub until then, see
++// AddressSpace::LinkBlockLinks); the stub stores the guest PC and returns to the dispatcher.
++// Hot blocks were 10 percent fall-back instructions that only run while a target is missing.
++static void EmitA32LinkStub(oaknut::CodeGenerator& code, EmitContext& ctx, IR::LocationDescriptor next, SharedLabel stub) {
++    const std::size_t index = ctx.ebi.block_relocations[next].size();
++    EmitBlockLinkRelocation(code, ctx, next, BlockRelocationType::Branch);
++    ctx.deferred_emits.emplace_back([&code, &ctx, next, index, stub] {
++        code.l(*stub);
++        ctx.ebi.block_relocations[next][index].stub_offset = code.xptr<CodePtr>() - ctx.ebi.entry_point;
++        code.MOV(Wscratch0, A32::LocationDescriptor{next}.PC());
++        code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
++        EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
++    });
++}
++
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+     EmitSetUpperLocationDescriptor(code, ctx, terminal.next, initial_location);
+ 
+     oaknut::Label fail;
+ 
+     if (ctx.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
++        if (ctx.conf.link_stubs) {
++            // GammaOS: only the check and the link slot stay in the body; the fall-back is a
++            // stub in the block's cold code (see EmitA32LinkStub).
++            SharedLabel stub = GenSharedLabel();
++            if (ctx.conf.enable_cycle_counting) {
++                code.CMP(Xticks, 0);
++                code.B(LE, *stub);
++            } else {
++                code.LDAR(Wscratch0, Xhalt);
++                code.CBNZ(Wscratch0, *stub);
++            }
++            EmitA32LinkStub(code, ctx, terminal.next, stub);
++            return;
++        }
+         if (ctx.conf.enable_cycle_counting) {
+             code.CMP(Xticks, 0);
+             code.B(LE, fail);
+@@ -86,6 +116,10 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
+     EmitSetUpperLocationDescriptor(code, ctx, terminal.next, initial_location);
+ 
+     if (ctx.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
++        if (ctx.conf.link_stubs) {
++            EmitA32LinkStub(code, ctx, terminal.next, GenSharedLabel());
++            return;
++        }
+         EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
+     }
+ 
+@@ -95,7 +129,30 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
+ }
+ 
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
+-    if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
++    if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step && ctx.conf.rsb_scheduled) {
++        // GammaOS: the same pop, ordered for an in-order core. The guest PC (with the upper
++        // location descriptor) does not depend on the RSB index, so its load goes into the
++        // latency of the index load, and the entry load (LDP) is issued before the index
++        // write-back so the SUB/STR hide part of its latency. The rsb_ptr slot and the RSB
++        // entries are different stack words, so the reordered store cannot change what the
++        // LDP reads.
++        oaknut::Label fail;
++
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
++        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        code.AND(Wscratch2, Wscratch2, RSBIndexMask);
++        code.ADD(X2, SP, Xscratch2);
++        code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
++        code.SUB(Wscratch2, Wscratch2, sizeof(RSBEntry));
++        code.STR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
++
++        code.CMP(X0, Xscratch0);
++        code.B(NE, fail);
++        code.BR(Xscratch1);
++
++        code.l(fail);
++    } else if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
+         oaknut::Label fail;
+ 
+         code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+diff --git a/externals/dynarmic/src/dynarmic/frontend/A32/translate/a32_translate.h b/externals/dynarmic/src/dynarmic/frontend/A32/translate/a32_translate.h
+index 0f2c3a1..2bb61d7 100644
+--- a/externals/dynarmic/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/externals/dynarmic/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -29,6 +29,24 @@ struct TranslationOptions {
+     /// If this is false, we treat the instruction as a NOP.
+     /// If this is true, we emit an ExceptionRaised instruction.
+     bool hook_hint_instructions = true;
++
++    /// GammaOS: a conditional B (ARM state) after other instructions of an unconditional block
++    /// ends the block with an If terminal instead of splitting the block before it.
++    bool cond_branch_terminal = false;
++
++    /// GammaOS: a conditional MOV (ARM state, no S, not to the PC) outside a conditional block
++    /// becomes a select on the condition instead of splitting the block around it.
++    bool cond_select_mov = false;
++
++    /// GammaOS: a conditional LDR into the PC without writeback (ARM state) outside a
++    /// conditional block loads through a selected address and ends the block with an If
++    /// terminal instead of splitting the block around it.
++    bool cond_ldr_pc = false;
++
++    /// GammaOS: an unconditional forward B (ARM state) outside a conditional block is followed
++    /// while translating (once per block, within 32 KiB): the target code joins this block
++    /// instead of being entered through a link (one block arrival less).
++    bool superblock_forward_b = false;
+ };
+ 
+ /**
+diff --git a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp
+index d87cfcf..bba3f71 100644
+--- a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp
++++ b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_branch.cpp
+@@ -11,11 +11,45 @@ namespace Dynarmic::A32 {
+ 
+ // B <label>
+ bool TranslatorVisitor::arm_B(Cond cond, Imm<24> imm24) {
++    // GammaOS: a conditional branch that follows other instructions would end the block here
++    // (LinkBlockFast to itself) and become a block of its own that holds only the flag test
++    // and the two links. End this block with that test instead, as thumb16_B_t1 does: one
++    // block entry less per taken or untaken branch. Not while a conditional block is being
++    // translated (its instructions are only executed on the condition passed path and its
++    // failed path already links to this instruction); in the trailing part of one the
++    // terminal only runs on the passed path, which is where the branch belongs.
++    if (options.cond_branch_terminal && cond != Cond::AL && cond != Cond::NV &&
++        cond_state != ConditionalState::Translating && cond_state != ConditionalState::Break &&
++        !ir.block.empty()) {
++        const u32 imm32 = mcl::bit::sign_extend<26, u32>(imm24.ZeroExtend() << 2) + 8;
++        const auto then_location = ir.current_location.AdvancePC(imm32);
++        const auto else_location = ir.current_location.AdvancePC(4);
++        ir.SetTerm(IR::Term::If{cond, IR::Term::LinkBlock{then_location}, IR::Term::LinkBlock{else_location}});
++        return false;
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+ 
+     const u32 imm32 = mcl::bit::sign_extend<26, u32>(imm24.ZeroExtend() << 2) + 8;
++
++    // GammaOS superblock: an unconditional forward branch is followed instead of ending the
++    // block: translation goes on at the target, so the target code is entered by falling
++    // through (the arrival stall on a linked block's first instruction was 12.7 percent of
++    // Kirby's emulation thread). Once per block, forward only (the block's invalidation range
++    // [start, end) then covers the skipped bytes too, a safe over-approximation) and within
++    // 32 KiB so that range stays small; not inside a conditional block (its trailing
++    // instructions only run on the passed path) and not when single stepping.
++    if (options.superblock_forward_b && cond == Cond::AL && !followed_branch &&
++        cond_state == ConditionalState::None && imm32 >= 4 && imm32 <= 32 * 1024 &&
++        !ir.current_location.SingleStepping()) {
++        followed_branch = true;
++        // The translation loop advances the location by 4 after this instruction.
++        ir.current_location = ir.current_location.AdvancePC(imm32 - 4);
++        return true;
++    }
++
+     const auto new_location = ir.current_location.AdvancePC(imm32);
+     ir.SetTerm(IR::Term::LinkBlock{new_location});
+     return false;
+diff --git a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 44ac245..9ae709f 100644
+--- a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -28,6 +28,8 @@ struct TranslatorVisitor final {
+ 
+     A32::IREmitter ir;
+     ConditionalState cond_state = ConditionalState::None;
++    // GammaOS: this block already absorbed the target of an unconditional branch (superblock).
++    bool followed_branch = false;
+     TranslationOptions options;
+ 
+     size_t current_instruction_size;
+diff --git a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
+index 9d7ea6a..6ca6ca2 100644
+--- a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
++++ b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/data_processing.cpp
+@@ -7,6 +7,20 @@
+ 
+ namespace Dynarmic::A32 {
+ 
++// GammaOS (TranslationOptions::cond_select_mov): a MOV<c> (no S, not to the PC) after other
++// instructions would end the block (LinkBlockFast to itself) and start a conditional block,
++// and the next unconditional or differently conditioned instruction would start another. As a
++// select it costs one flag reload and a CSEL in the same block. The select reads the flags
++// from the state like the conditional block entry does (ConditionalSelect counts as a CPSR
++// read, so the flags pass keeps the flag store it depends on). Inside a conditional block
++// (Translating) the usual path is kept; in its trailing part the select only runs on the
++// passed path, where the instruction belongs.
++static bool UseCondSelectMov(const TranslatorVisitor& v, Cond cond, bool S, Reg d) {
++    return v.options.cond_select_mov && cond != Cond::AL && cond != Cond::NV && !S && d != Reg::PC &&
++           (v.cond_state == ConditionalState::None || v.cond_state == ConditionalState::Trailing) &&
++           !v.ir.block.empty();
++}
++
+ // ADC{S}<c> <Rd>, <Rn>, #<imm>
+ bool TranslatorVisitor::arm_ADC_imm(Cond cond, bool S, Reg n, Reg d, int rotate, Imm<8> imm8) {
+     if (!ArmConditionPassed(cond)) {
+@@ -485,6 +499,12 @@ bool TranslatorVisitor::arm_EOR_rsr(Cond cond, bool S, Reg n, Reg d, Reg s, Shif
+ 
+ // MOV{S}<c> <Rd>, #<const>
+ bool TranslatorVisitor::arm_MOV_imm(Cond cond, bool S, Reg d, int rotate, Imm<8> imm8) {
++    if (UseCondSelectMov(*this, cond, S, d)) {
++        const auto value = ir.Imm32(ArmExpandImm(rotate, imm8));
++        ir.SetRegister(d, ir.ConditionalSelect(cond, value, ir.GetRegister(d)));
++        return true;
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+@@ -512,6 +532,12 @@ bool TranslatorVisitor::arm_MOV_imm(Cond cond, bool S, Reg d, int rotate, Imm<8>
+ 
+ // MOV{S}<c> <Rd>, <Rm>
+ bool TranslatorVisitor::arm_MOV_reg(Cond cond, bool S, Reg d, Imm<5> imm5, ShiftType shift, Reg m) {
++    if (UseCondSelectMov(*this, cond, S, d)) {
++        const auto value = EmitImmShift(ir.GetRegister(m), shift, imm5, ir.GetCFlag()).result;
++        ir.SetRegister(d, ir.ConditionalSelect(cond, value, ir.GetRegister(d)));
++        return true;
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+diff --git a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/load_store.cpp b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
+index 7ef8b7e..57df3a5 100644
+--- a/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
++++ b/externals/dynarmic/src/dynarmic/frontend/A32/translate/impl/load_store.cpp
+@@ -65,8 +65,41 @@ static IR::U32 GetAddress(A32::IREmitter& ir, bool P, bool U, bool W, Reg n, IR:
+     return address;
+ }
+ 
++// GammaOS (TranslationOptions::cond_ldr_pc): a conditional LDR into the PC without writeback
++// after other instructions (the compiled switch, cmp r0, #n; ldrlo pc, [pc, r0, lsl #2]) would
++// end the block before it and become a conditional block holding only the flag test and the
++// load. Instead the load stays in this block: it reads through the real address when the
++// condition passes and through the instruction's own address (always readable code) when it
++// fails, the PC becomes the loaded value or the next instruction accordingly, and the block
++// ends with an If terminal (dispatch on the loaded PC, or the direct link to the next
++// instruction). Both selects read the flags from the state, as the conditional block entry
++// did (ConditionalSelect counts as a CPSR read, so the flags pass keeps the flag store).
++// Not inside a conditional block (its instructions only run on its passed path); in the
++// trailing part of one the terminal runs on the passed path, where the load belongs.
++static bool UseCondLoadPC(const TranslatorVisitor& v, Cond cond, bool P, bool W) {
++    return v.options.cond_ldr_pc && cond != Cond::AL && cond != Cond::NV && P && !W &&
++           (v.cond_state == ConditionalState::None || v.cond_state == ConditionalState::Trailing) &&
++           !v.ir.block.empty();
++}
++
++static bool CondLoadPC(TranslatorVisitor& v, Cond cond, const IR::U32& address) {
++    auto& ir = v.ir;
++    const u32 pc = ir.current_location.PC();
++    const auto safe_address = ir.ConditionalSelect(cond, address, ir.Imm32(pc));
++    const auto data = ir.ReadMemory32(safe_address, IR::AccType::NORMAL);
++    ir.LoadWritePC(ir.ConditionalSelect(cond, data, ir.Imm32(pc + 4)));
++    ir.SetTerm(IR::Term::If{cond, IR::Term::FastDispatchHint{}, IR::Term::LinkBlock{ir.current_location.AdvancePC(4)}});
++    return false;
++}
++
+ // LDR <Rt>, [PC, #+/-<imm>]
+ bool TranslatorVisitor::arm_LDR_lit(Cond cond, bool U, Reg t, Imm<12> imm12) {
++    if (t == Reg::PC && UseCondLoadPC(*this, cond, true, false)) {
++        const u32 base = ir.AlignPC(4);
++        const u32 address = U ? (base + imm12.ZeroExtend()) : (base - imm12.ZeroExtend());
++        return CondLoadPC(*this, cond, ir.Imm32(address));
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+@@ -98,6 +131,10 @@ bool TranslatorVisitor::arm_LDR_imm(Cond cond, bool P, bool U, bool W, Reg n, Re
+         return UnpredictableInstruction();
+     }
+ 
++    if (t == Reg::PC && UseCondLoadPC(*this, cond, P, W)) {
++        return CondLoadPC(*this, cond, GetAddress(ir, P, U, W, n, ir.Imm32(imm12.ZeroExtend())));
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+@@ -135,6 +172,11 @@ bool TranslatorVisitor::arm_LDR_reg(Cond cond, bool P, bool U, bool W, Reg n, Re
+         return UnpredictableInstruction();
+     }
+ 
++    if (t == Reg::PC && UseCondLoadPC(*this, cond, P, W)) {
++        const auto offset = EmitImmShift(ir.GetRegister(m), shift, imm5, ir.GetCFlag()).result;
++        return CondLoadPC(*this, cond, GetAddress(ir, P, U, W, n, offset));
++    }
++
+     if (!ArmConditionPassed(cond)) {
+         return true;
+     }
+diff --git a/externals/dynarmic/src/dynarmic/interface/A32/config.h b/externals/dynarmic/src/dynarmic/interface/A32/config.h
+index a479411..cee1f81 100644
+--- a/externals/dynarmic/src/dynarmic/interface/A32/config.h
++++ b/externals/dynarmic/src/dynarmic/interface/A32/config.h
+@@ -239,9 +239,44 @@ struct UserConfig {
+     /// calls into C++ for the block lookup (needs OptimizationFlag::FastDispatch).
+     bool dispatcher_fast_probe = false;
+ 
++    /// GammaOS (arm64 backend): keep each block's cold code (memory access fallbacks) in a
++    /// separate area of its code cache segment, so the block bodies stay dense in the
++    /// instruction cache.
++    bool far_code = false;
++
++    /// GammaOS (translation, ARM state): a conditional B after other instructions of an
++    /// unconditional block ends that block with an If terminal (both ways linked), the way the
++    /// Thumb B<c> is translated, instead of ending the block there and translating the branch
++    /// as a block of its own.
++    bool cond_branch_terminal = false;
++
++    /// GammaOS (translation, ARM state): a conditional MOV (no S, not to the PC) outside a
++    /// conditional block becomes a select on the condition, so the block goes on instead of
++    /// being split around it.
++    bool cond_select_mov = false;
++
++    /// GammaOS (translation, ARM state): a conditional LDR into the PC without writeback (the
++    /// compiled switch: cmp, ldrlo pc, [pc, rX, lsl #2]) after other instructions loads through
++    /// an address selected on the condition and ends the block with an If terminal, instead of
++    /// becoming a conditional block of its own.
++    bool cond_ldr_pc_terminal = false;
++
++    /// GammaOS (translation, ARM state): an unconditional forward B outside a conditional block
++    /// is followed while translating (once per block, within 32 KiB), so the target joins the
++    /// block instead of being entered through a link.
++    bool superblock_forward_b = false;
++
++    /// GammaOS (arm64 backend): the return stack buffer push and pop sequences are emitted
++    /// with their independent instructions moved into the load latency of the RSB index.
++    bool rsb_scheduled = false;
++
++    /// GammaOS (arm64 backend): block link terminals keep only the link slot in the block body;
++    /// the fall-back to the dispatcher is a stub in the block's cold code.
++    bool link_stubs = false;
+     /// GammaOS: fast dispatch table size as a power of two (default 16 = 64K entries, 1 MiB).
+     /// Applied when the address space is built; the whole process shares one value.
+     std::size_t fast_dispatch_bits = 16;
++
+     /// This option relates to the CPSR.E flag. Enabling this option disables modification
+     /// of CPSR.E by the emulated program, forcing it to 0.
+     /// NOTE: Calling Jit::SetCpsr with CPSR.E=1 while this option is enabled may result
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 78b5ba3..90d07b4 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -409,6 +409,63 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+         Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_disp_probe");
+     config.dispatcher_fast_probe = disp_probe;
+ 
++    // GammaOS: block bodies apart from their cold fallback code in the code cache. Guest code
++    // with many small blocks (Kirby: Planet Robobot's script interpreter) spent a quarter of its
++    // JIT time arriving at block entries. persist.gammaos.azahar_nano.jit_far_code = 1 / 0
++    // forces it on / off; default Mali only.
++    static const bool far_code =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_far_code");
++    config.far_code = far_code;
++
++    // GammaOS: ARM state conditional branches end the block they follow with an If terminal
++    // instead of a block split (Kirby: Planet Robobot spent 4.9 percent of the emulation thread
++    // in blocks that held only a conditional branch, 41 percent of it on their first
++    // instruction). persist.gammaos.azahar_nano.jit_cond_branch = 1 / 0 forces it on / off;
++    // default on for the Mali devices only (with jit_cond_mov and jit_rsb_sched: Kirby slot 1
++    // emulation thread 20.2 -> 19.2 ms a frame on both RG DS drivers, vendor 49 -> 51.8 fps).
++    static const bool cond_branch =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_cond_branch");
++    config.cond_branch_terminal = cond_branch;
++
++    // GammaOS: ARM state MOV<c> (no S, not to the PC) after other instructions becomes a select
++    // instead of a block split. persist.gammaos.azahar_nano.jit_cond_mov = 1 / 0 forces it on /
++    // off; default on for the Mali devices only.
++    static const bool cond_mov =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_cond_mov");
++    config.cond_select_mov = cond_mov;
++
++    // GammaOS: ARM state conditional LDR into the PC without writeback (the compiled switch
++    // of Kirby's script interpreter: cmp, ldrlo pc, [pc, r0, lsl #2]) after other instructions
++    // loads through a selected address and ends the block with an If terminal instead of a
++    // conditional block of its own. persist.gammaos.azahar_nano.jit_cond_ldr_pc = 1 turns it
++    // on; default off everywhere (measured neutral on Kirby, 51.9 to 52.2 against 51.7 to 52.6).
++    static const bool cond_ldr_pc =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_cond_ldr_pc", false);
++    config.cond_ldr_pc_terminal = cond_ldr_pc;
++
++    // GammaOS: ARM state unconditional forward B followed while translating (superblocks: the
++    // target code joins the block, one block arrival less; Kirby spent 12.7 percent of the
++    // emulation thread on the first instruction of blocks).
++    // persist.gammaos.azahar_nano.jit_superblock = 1 turns it on; default off (measured neutral
++    // on Kirby: 52.1 to 52.5 fps against 52.2 to 53.0, frame CPU 14.22 against 14.33 ms).
++    static const bool superblock =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_superblock", false);
++    config.superblock_forward_b = superblock;
++
++    // GammaOS: return stack buffer push and pop emitted in an order that hides the RSB index
++    // load latency (same instructions). persist.gammaos.azahar_nano.jit_rsb_sched = 1 / 0
++    // forces it on / off; default on for the Mali devices only.
++    static const bool rsb_sched =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_rsb_sched");
++    config.rsb_scheduled = rsb_sched;
++
++    // GammaOS: block link fall-backs (store the guest PC, return to the dispatcher) out of the
++    // block bodies into their cold code; the unlinked slot branches there. Hot Kirby blocks
++    // carried 10 percent of such instructions that never run once linked.
++    // persist.gammaos.azahar_nano.jit_link_stubs = 1 / 0 forces it on / off; default Mali only.
++    static const bool link_stubs =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.jit_link_stubs");
++    config.link_stubs = link_stubs;
+     // GammaOS: fast dispatch table size, 2^bits entries (persist.gammaos.azahar_nano.jit_disp_bits).
+     // Default 14 on the Mali devices (256 KiB, inside the Cortex-A55's L2: Kirby emulation thread
+     // 13.1 to 13.4 ms a frame against 13.8 with 16), 16 elsewhere (dynarmic's 1 MiB table).
+@@ -420,6 +477,7 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+             config.fast_dispatch_bits = static_cast<std::size_t>(bits);
+         }
+     }
++
+     // Multi-process state
+     config.processor_id = GetID();
+     config.global_monitor = &exclusive_monitor.monitor;
+@@ -455,6 +513,12 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+             config.unsafe_optimizations = true;
+             config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+         }
++        LOG_INFO(Core_ARM11,
++                 "JIT for {:016X}: global exclusive monitor {}, dispatcher probe {}, far code {}, "
++                 "cond branch {}, cond mov {}, rsb sched {}",
++                 title_id, ignore_monitor ? "ignored" : "kept", disp_probe ? "on" : "off",
++                 far_code ? "on" : "off", cond_branch ? "on" : "off", cond_mov ? "on" : "off",
++                 rsb_sched ? "on" : "off");
+     }
+ 
+     return std::make_unique<Dynarmic::A32::Jit>(config);

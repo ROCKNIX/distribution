@@ -1,0 +1,273 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: PICA command list and uniform trims
+
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index 04eeaea..36bf899 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -750,6 +750,10 @@ void GPU::SyncShadow() {
+ bool GPU::AsyncPending() const {
+ }
+ 
++bool GPU::AsyncActive() const {
++    return async != nullptr;
++}
++
+ MICROPROFILE_DEFINE(GPU_DisplayTransfer, "GPU", "DisplayTransfer", MP_RGB(100, 100, 255));
+ MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(100, 255, 100));
+ 
+@@ -1699,9 +1703,9 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
+ 
+     // Also mark shader setups as dirty so uniforms get re-uploaded and
+     // stale pointers to the old rasterizer's JIT cache are cleared.
+-    impl->pica.vs_setup.uniforms_dirty = true;
++    impl->pica.vs_setup.MarkAllUniformsDirty();
+     impl->pica.vs_setup.cached_shader = nullptr;
+-    impl->pica.gs_setup.uniforms_dirty = true;
++    impl->pica.gs_setup.MarkAllUniformsDirty();
+     impl->pica.gs_setup.cached_shader = nullptr;
+ 
+     // Mark all cached LUT/table state in pica as dirty
+diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
+index 468e062..b1b0af3 100644
+--- a/src/video_core/gpu.h
++++ b/src/video_core/gpu.h
+@@ -145,6 +145,8 @@ public:
+     bool AsyncWaitProgress();
+     /// True while command lists are queued or being processed.
+     bool AsyncPending() const;
++    /// GammaOS: the async command list worker is in use.
++    bool AsyncActive() const;
+     /// Mode 2 and called from the emulation thread: register writes and commands are queued.
+     bool AsyncQueued() const;
+ 
+diff --git a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
+index e5a368f..9bfab27 100644
+--- a/src/video_core/pica/pica_core.cpp
++++ b/src/video_core/pica/pica_core.cpp
+@@ -262,6 +262,7 @@ static constexpr std::array<u32, 16> ExpandBitsToBytes = {
+ void PicaCore::ProcessCmdList(PAddr list, u32 size, const u32* words) [[hot]] {
+     const u8* head = words ? reinterpret_cast<const u8*>(words) : memory.GetPhysicalPointer(list);
+     cmd_list.Reset(list, head, size);
++    ++cmd_list_serial;
+ 
+     bool stop_requested = false;
+     bool skip_fast_path = false;
+@@ -285,6 +286,10 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, const u32* words) [[hot]] {
+             if (!skip_fast_path) {
+                 constexpr u32 batch_size = 4;
+                 u32 index = cmd_list.current_index;
++                // GammaOS: the command words come from guest memory the guest just wrote, and
++                // the load of each header was the hottest spot of this loop (Kirby: Planet
++                // Robobot, 345 draws a frame): ask for the stream 256 bytes ahead.
++                __builtin_prefetch(cmd_list.head + index + 64);
+                 u32 ids[batch_size], values[batch_size], masks[batch_size];
+                 u32 run = 0;
+ 
+@@ -499,6 +504,32 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+     case PICA_REG_INDEX(lighting.lut_data[7]): {
+         auto& lut_config = regs.internal.lighting.lut_config;
+ 
++        // GammaOS: games upload whole lighting LUTs for every draw, almost always with the
++        // contents the table already has. Compare a run at a time and copy only a changed run
++        // (same table contents and dirty bit as the per entry loop below).
++        // persist.gammaos.azahar_nano.lut_runs=0 keeps the per entry loop; default Mali only.
++        static const bool lut_runs =
++            Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.lut_runs");
++        if (lut_runs && lut_config.type < lighting.luts.size()) {
++            auto& lut = lighting.luts[lut_config.type];
++            static_assert(sizeof(lut[0]) == sizeof(u32));
++            u32 index = lut_config.index;
++            const u32* src = values;
++            for (u32 left = count; left > 0;) {
++                const u32 start = index % lut.size();
++                const u32 run = std::min<u32>(left, static_cast<u32>(lut.size()) - start);
++                if (std::memcmp(&lut[start], src, run * sizeof(u32)) != 0) {
++                    std::memcpy(&lut[start], src, run * sizeof(u32));
++                    lighting.lut_dirty |= 1u << lut_config.type;
++                }
++                index += run;
++                src += run;
++                left -= run;
++            }
++            lut_config.index.Assign(lut_config.index + count);
++            break;
++        }
++
+         for (u32 i = 0; i < count; i++) {
+             const u32 prev =
+                 std::exchange(lighting
+diff --git a/src/video_core/pica/pica_core.h b/src/video_core/pica/pica_core.h
+index 94cd7bb..d6bbfb0 100644
+--- a/src/video_core/pica/pica_core.h
++++ b/src/video_core/pica/pica_core.h
+@@ -447,6 +447,13 @@ private:
+         }
+     }
+ 
++public:
++    /// GammaOS: incremented at the start of every command list (no guest code runs while one
++    /// is processed, so guest memory only changes there through the rasterizer's downloads).
++    u64 CmdListSerial() const {
++        return cmd_list_serial;
++    }
++
+ private:
+     Memory::MemorySystem& memory;
+     VideoCore::RasterizerInterface* rasterizer;
+@@ -455,6 +462,7 @@ private:
+     GeometryPipeline geometry_pipeline;
+     PrimitiveAssembler primitive_assembler;
+     CommandList cmd_list;
++    u64 cmd_list_serial = 0;
+     ChainedCopyLookup chained_copy_lookup;
+     std::unique_ptr<ShaderEngine> shader_engine;
+ };
+diff --git a/src/video_core/pica/shader_setup.cpp b/src/video_core/pica/shader_setup.cpp
+index 2770012..f1efe58 100644
+--- a/src/video_core/pica/shader_setup.cpp
++++ b/src/video_core/pica/shader_setup.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+@@ -40,14 +41,20 @@ void ShaderSetup::WriteUniformBoolReg(u32 value) {
+     const auto bits = BitSet32(value);
+     for (u32 i = 0; i < uniforms.b.size(); ++i) {
+         const bool prev = std::exchange(uniforms.b[i], bits[i]);
+-        uniforms_dirty |= prev != bits[i];
++        if (prev != bits[i]) {
++            uniforms_dirty = true;
++            dirty_bi = true;
++        }
+     }
+ }
+ 
+ void ShaderSetup::WriteUniformIntReg(u32 index, const Common::Vec4<u8> values) {
+     ASSERT(index < uniforms.i.size());
+     const auto prev = std::exchange(uniforms.i[index], values);
+-    uniforms_dirty |= prev != values;
++    if (prev != values) {
++        uniforms_dirty = true;
++        dirty_bi = true;
++    }
+ }
+ 
+ std::optional<u32> ShaderSetup::WriteUniformFloatReg(ShaderRegs& config, u32 value) {
+@@ -66,7 +73,11 @@ std::optional<u32> ShaderSetup::WriteUniformFloatReg(ShaderRegs& config, u32 val
+ 
+     const u32 index = uniform_setup.index.Value();
+     const auto prev = std::exchange(uniforms.f[index], uniform);
+-    uniforms_dirty |= prev != uniform;
++    if (prev != uniform) {
++        uniforms_dirty = true;
++        dirty_f_lo = std::min(dirty_f_lo, index);
++        dirty_f_hi = std::max(dirty_f_hi, index + 1);
++    }
+     uniform_setup.index.Assign(index + 1);
+     return index;
+ }
+@@ -98,7 +109,11 @@ std::optional<ShaderSetup::UniformWriteRange> ShaderSetup::WriteUniformFloatRegR
+ 
+         const u32 index = uniform_setup.index.Value();
+         const auto prev = std::exchange(uniforms.f[index], uniform);
+-        uniforms_dirty |= prev != uniform;
++        if (prev != uniform) {
++            uniforms_dirty = true;
++            dirty_f_lo = std::min(dirty_f_lo, index);
++            dirty_f_hi = std::max(dirty_f_hi, index + 1);
++        }
+         uniform_setup.index.Assign(index + 1);
+ 
+         if (!first_index) {
+diff --git a/src/video_core/pica/shader_setup.h b/src/video_core/pica/shader_setup.h
+index 3190429..f3f7b64 100644
+--- a/src/video_core/pica/shader_setup.h
++++ b/src/video_core/pica/shader_setup.h
+@@ -160,6 +160,17 @@ public:
+     u32 entry_point{};
+     const void* cached_shader{};
+     bool uniforms_dirty = true;
++    // GammaOS: what changed since the rasterizer last converted the uniforms (float registers
++    // [dirty_f_lo, dirty_f_hi), and the bool/int registers), so it converts only those.
++    u32 dirty_f_lo = 0;
++    u32 dirty_f_hi = 96;
++    bool dirty_bi = true;
++    void MarkAllUniformsDirty() {
++        uniforms_dirty = true;
++        dirty_f_lo = 0;
++        dirty_f_hi = 96;
++        dirty_bi = true;
++    }
+ 
+     // bool requires_fixup = false;
+     // bool has_fixup = false;
+@@ -196,7 +207,7 @@ private:
+         // ar & requires_fixup;
+         // ar & has_fixup;
+         if (Archive::is_loading::value) {
+-            uniforms_dirty = true;
++            MarkAllUniformsDirty();
+         }
+     }
+ };
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 63c5242..0ff0483 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -127,6 +127,11 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+     ApplyHybridProp();
+     (void)HybridDebugBits(); // latch the debug switches at startup
+     vertex_depth_enabled = instance.UseVertexDepth();
++    // GammaOS: entries 96 to 127 of the PICA uniform table read as 1.0 (shader_uniforms.h);
++    // the cache below is updated by dirty range, so they are set once here.
++    for (std::size_t j = 96; j < vs_pica_cache.f.size(); j++) {
++        vs_pica_cache.f[j] = Common::MakeVec<f32>(1.f, 1.f, 1.f, 1.f);
++    }
+ 
+     vertex_buffers.fill(stream_buffer.Handle());
+ 
+@@ -1505,6 +1510,29 @@ void RasterizerVulkan::UploadUniforms(bool accelerate_draw) {
+     }
+ 
+     if (sync_vs_pica || invalidate) {
++        // GammaOS: this runs for most draws (games change vertex shader uniforms per draw,
++        // usually a few matrices). Convert only the registers that changed into a host copy,
++        auto& setup = pica.vs_setup;
++        if (setup.dirty_bi) {
++            vs_pica_cache.b = 0;
++            for (u32 j = 0; j < setup.uniforms.b.size(); j++) {
++                vs_pica_cache.b |= setup.uniforms.b[j] << j;
++            }
++            for (u32 j = 0; j < setup.uniforms.i.size(); j++) {
++                const auto& v = setup.uniforms.i[j];
++                vs_pica_cache.i[j] = Common::MakeVec<u32>(v.x, v.y, v.z, v.w);
++            }
++        }
++        const u32 hi = std::min<u32>(setup.dirty_f_hi, static_cast<u32>(setup.uniforms.f.size()));
++        for (u32 j = setup.dirty_f_lo; j < hi; j++) {
++            const auto& v = setup.uniforms.f[j];
++            vs_pica_cache.f[j] = Common::MakeVec<f32>(v.x.ToFloat32(), v.y.ToFloat32(),
++                                                      v.z.ToFloat32(), v.w.ToFloat32());
++        }
++        setup.dirty_f_lo = static_cast<u32>(setup.uniforms.f.size());
++        setup.dirty_f_hi = 0;
++        setup.dirty_bi = false;
++        std::memcpy(uniforms + used_bytes, &vs_pica_cache, sizeof(vs_pica_cache));
+         pipeline_cache.UpdateRange(0, offset + used_bytes);
+         pica.vs_setup.uniforms_dirty = false;
+         used_bytes += uniform_size_aligned_vs_pica;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index f31edfc..002a652 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -141,6 +141,8 @@ private:
+     bool hybrid_baked = false; ///< GammaOS: this fallback draw uses a precompiled baked shader
+     void PrepareUberDraw(u32& variant_key, std::array<u32, 16>& tev_pack, bool upload);
+     u32 fallback_vertices_this_frame = 0; ///< GammaOS: CPU vertex budget of fallback draws
++    /// GammaOS: the converted vertex shader uniforms, updated per changed register.
++    Pica::Shader::Generator::VSPicaUniformData vs_pica_cache{};
+     u32 skipped_draws_since_present = 0;  ///< GammaOS: draws left out while their pipeline compiles
+     u32 frame_index = 1;
+     std::unordered_map<u64, u32> budget_held_since; ///< pipeline hash -> first held frame ///< GammaOS: this software draw replaces a declined hw draw

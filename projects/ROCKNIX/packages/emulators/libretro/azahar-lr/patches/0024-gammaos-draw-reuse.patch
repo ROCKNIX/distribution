@@ -1,0 +1,345 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: reuse descriptor sets, render targets and uniforms between draws
+
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index d6a1b3d..3d4614d 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -863,6 +863,16 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+         static_cast<u32>(std::clamp(viewport_rect.bottom, 0, framebuffer_height)),
+     };
+ 
++    const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
++    const bool memo_allowed = BindMemoEnabled();
++    if (memo_allowed && fb_memo.epoch == cache_epoch && fb_memo.viewport == viewport_clamped &&
++        fb_memo.using_color == using_color_fb && fb_memo.using_depth == using_depth_fb &&
++        fb_memo.shadow == shadow_rendering && fb_memo.res_scale == resolution_scale_factor &&
++        std::memcmp(&fb_memo.config, &config, sizeof(config)) == 0) {
++        return FramebufferHelper<T>{this, &slot_framebuffers[fb_memo.fb_id], config.IsFlipped(),
++                                    regs.rasterizer, fb_memo.fb_rect};
++    }
++
+     SurfaceParams color_params;
+     color_params.is_tiled = true;
+     color_params.res_scale = resolution_scale_factor;
+@@ -932,7 +942,7 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+         .depth_id = depth_id,
+         .color_level = color_level,
+         .depth_level = depth_level,
+-        .shadow_rendering = regs.framebuffer.IsShadowRendering(),
++        .shadow_rendering = shadow_rendering,
+     };
+ 
+     auto [it, new_framebuffer] = framebuffers.try_emplace(fb_params);
+@@ -942,6 +952,21 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+         Surface* depth_surface = depth_id ? &slot_surfaces[depth_id] : nullptr;
+         it->second = slot_framebuffers.insert(runtime, fb_params, color_surface, depth_surface);
+     }
++    if (memo_allowed) {
++        fb_memo = FramebufferMemo{
++            .config = config,
++            .viewport = viewport_clamped,
++            .epoch = cache_epoch,
++            .res_scale = resolution_scale_factor,
++            .using_color = using_color_fb,
++            .using_depth = using_depth_fb,
++            .shadow = shadow_rendering,
++            .fb_id = it->second,
++            .fb_rect = fb_rect,
++        };
++    } else {
++        fb_memo.epoch = ~0ull;
++    }
+ 
+     return FramebufferHelper<T>{this, &slot_framebuffers[it->second],
+                                 regs.framebuffer.framebuffer.IsFlipped(), regs.rasterizer, fb_rect};
+@@ -1659,6 +1684,7 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+         }();
+         if (!inv_skip || !surface.IsRegionInvalid(interval)) {
+             surface.MarkInvalid(interval);
++            ++cache_epoch; // a texture lookup must validate it again
+         }
+         if (!surface.IsFullyInvalid()) {
+             return;
+@@ -1793,6 +1819,7 @@ void RasterizerCache<T>::ResetForLoad() {
+         }
+     }
+     ClearAll(false);
++    fb_memo.epoch = ~0ull;
+     runtime.Finish();
+     RunGarbageCollector();
+ }
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index c209b46..b540242 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -39,6 +39,17 @@ enum class TextureFilter : u32;
+ 
+ namespace VideoCore {
+ 
++/// GammaOS: persist.gammaos.azahar_nano.bind_memo=0 turns off the per-draw reuse of the
++/// previous texture bindings and render targets (A/B switch).
++inline bool BindMemoEnabled() {
++    static const bool enabled = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.bind_memo", v);
++        return v[0] != '0';
++    }();
++    return enabled;
++}
++
+ enum class ScaleMatch {
+     Exact,   ///< Only accept same res scale
+     Upscale, ///< Only allow higher scale than params
+@@ -86,6 +97,12 @@ public:
+     void TickFrame();
+ 
+ 
++    /// GammaOS: changes whenever a lookup could return something different (surfaces validated,
++    /// uploaded, invalidated, registered, unregistered...). Callers memoize lookups on it.
++    u64 Epoch() const noexcept {
++        return cache_epoch;
++    }
++
+     /// GammaOS: true when the next TickFrame may drop every surface or upload custom textures,
+     /// which needs the worker thread idle. Plain garbage collection does not: it only deletes
+     /// surfaces whose last use the GPU has already completed.
+@@ -273,6 +290,20 @@ private:
+         SurfaceId owner{};
+         u64 epoch = ~0ull;
+     };
++    /// GammaOS: the previous GetFramebufferSurfaces result, valid while its inputs and the
++    /// cache epoch are unchanged (the lookups and validations would repeat exactly).
++    struct FramebufferMemo {
++        Pica::FramebufferRegs::FramebufferConfig config{};
++        Common::Rectangle<u32> viewport{};
++        u64 epoch = ~0ull;
++        u32 res_scale = 0;
++        bool using_color = false;
++        bool using_depth = false;
++        bool shadow = false;
++        FramebufferId fb_id{};
++        Common::Rectangle<u32> fb_rect{};
++    };
++    FramebufferMemo fb_memo{};
+     std::array<InvalidateMemo, 4> invalidate_memo{};
+     u32 invalidate_memo_next = 0;
+     u64 cache_epoch = 0;
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index a49154a..5275afb 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -54,6 +54,12 @@ public:
+     /// GammaOS: finishes the queued compiles and writes the fixed states and the driver pipeline
+     /// cache (when it grew), as the destructor does; the process exit path calls it instead.
+     void PersistDiskCache();
++
++    /// GammaOS: the set Acquire last bound for this heap.
++    vk::DescriptorSet BoundSet(DescriptorHeapType type) const {
++        return bound_descriptor_sets[static_cast<u32>(type)];
++    }
++
+     /// Acquires and binds a free descriptor set from the appropriate heap.
+     vk::DescriptorSet Acquire(DescriptorHeapType type) {
+         const u32 index = static_cast<u32>(type);
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0ff0483..6169b3f 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1085,11 +1085,43 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+ 
++    // GammaOS: the texture unit registers, main_config through texture2_format.
++    const u8* const tex_regs_lo = reinterpret_cast<const u8*>(&regs.texturing.main_config);
++    const u8* const tex_regs_hi =
++        reinterpret_cast<const u8*>(&regs.texturing.texture2_format) + sizeof(u32);
++    const std::size_t tex_regs_size = static_cast<std::size_t>(tex_regs_hi - tex_regs_lo);
++    ASSERT(tex_regs_size <= sizeof(tex_memo.regs));
++    const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
++    const u32 sampling = static_cast<u32>(Settings::values.texture_sampling.GetValue());
++    const u64 tick = scheduler.CurrentTick();
++    // The set may only be bound again while the command buffer it was committed to records:
++    // the pool hands it out again once that buffer has finished.
++    if (VideoCore::BindMemoEnabled() && tex_memo.valid && tex_memo.tick == tick && tex_memo.epoch == res_cache.Epoch() &&
++        tex_memo.color_view == color_view && tex_memo.sampling == sampling &&
++        pipeline_cache.BoundSet(DescriptorHeapType::Texture) == tex_memo.set &&
++        std::memcmp(tex_memo.regs.data(), tex_regs_lo, tex_regs_size) == 0) {
++        return;
++    }
++
+     const auto pica_textures = regs.texturing.GetTextures();
+     const bool use_cube_heap =
+         pica_textures[0].enabled && pica_textures[0].config.type == TextureType::ShadowCube;
+     const auto texture_set = pipeline_cache.Acquire(use_cube_heap ? DescriptorHeapType::Texture
+                                                                   : DescriptorHeapType::Texture);
++    // Only plain 2D bindings repeat exactly: shadow, cube and feedback bindings record copies or
++    // flags per draw.
++    bool memo_ok = true;
++    SCOPE_EXIT({
++        tex_memo.valid = memo_ok;
++        if (memo_ok) {
++            std::memcpy(tex_memo.regs.data(), tex_regs_lo, tex_regs_size);
++            tex_memo.epoch = res_cache.Epoch();
++            tex_memo.tick = tick;
++            tex_memo.color_view = color_view;
++            tex_memo.sampling = sampling;
++            tex_memo.set = texture_set;
++        }
++    });
+ 
+     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
+         const auto& texture = pica_textures[texture_index];
+@@ -1130,6 +1162,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+         if (texture_index == 0) {
+             switch (texture.config.type.Value()) {
+             case TextureType::Shadow2D: {
++                memo_ok = false;
+                 Surface& surface = res_cache.GetTextureSurface(texture);
+                 Sampler& sampler = res_cache.GetSampler(texture.config);
+                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+@@ -1138,10 +1171,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+                 continue;
+             }
+             case TextureType::ShadowCube: {
++                memo_ok = false;
+                 BindShadowCube(texture, texture_set);
+                 continue;
+             }
+             case TextureType::TextureCube: {
++                memo_ok = false;
+                 BindTextureCube(texture, texture_set);
+                 continue;
+             }
+@@ -1153,8 +1188,8 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+         // Bind the texture provided by the rasterizer cache
+         Surface& surface = res_cache.GetTextureSurface(texture);
+         Sampler& sampler = res_cache.GetSampler(texture.config);
+-        const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
+         const bool is_feedback_loop = color_view == surface.FramebufferView();
++        memo_ok &= !is_feedback_loop;
+         const vk::ImageView texture_view =
+             is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
+         update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
+@@ -1180,7 +1215,29 @@ void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
+         shadow_reading &= shadow_texture.enabled;
+     }
+ 
++    // GammaOS: reuse the previous draw's set when it binds the same image (see tex_memo).
++    const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
++    const u32 mode = shadow_writing ? 1u
++                     : shadow_reading
++                         ? 2u + regs.lighting.config0.shadow_selector.Value()
++                         : 0u;
++    const u64 tick = scheduler.CurrentTick();
++    if (VideoCore::BindMemoEnabled() && util_memo.tick == tick && util_memo.mode == mode &&
++        pipeline_cache.BoundSet(DescriptorHeapType::Utility) == util_memo.set &&
++        (mode == 0 || (mode == 1 && util_memo.color_view == color_view))) {
++        return;
++    }
++
+     const auto utility_set = pipeline_cache.Acquire(DescriptorHeapType::Utility);
++    // Shadow reads go through a lookup of the texture unit each draw; only the fixed bindings
++    // are kept.
++    util_memo = UtilityBindMemo{
++        .epoch = res_cache.Epoch(),
++        .tick = mode < 2 ? tick : ~0ull,
++        .color_view = color_view,
++        .set = utility_set,
++        .mode = mode,
++    };
+ 
+     // Reading and writing are mutually exclusive
+     assert(!(shadow_writing && shadow_reading));
+@@ -1512,6 +1569,7 @@ void RasterizerVulkan::UploadUniforms(bool accelerate_draw) {
+     if (sync_vs_pica || invalidate) {
+         // GammaOS: this runs for most draws (games change vertex shader uniforms per draw,
+         // usually a few matrices). Convert only the registers that changed into a host copy,
++        // then copy the 1.6 KB block to the mapped (uncached) buffer in one go.
+         auto& setup = pica.vs_setup;
+         if (setup.dirty_bi) {
+             vs_pica_cache.b = 0;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 002a652..90fab01 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -96,6 +96,29 @@ private:
+     /// Syncs all utility textures in the fragment shader.
+     void SyncUtilityTextures(const Framebuffer* framebuffer);
+ 
++    /// GammaOS: the texture and utility descriptor sets of the previous draw, kept while the
++    /// texture registers, the rasterizer cache and the command buffer are unchanged, so a
++    /// repeat draw skips the surface lookups and the descriptor writes.
++    struct TextureBindMemo {
++        static constexpr std::size_t Words = 0x30;
++        std::array<u32, Words> regs{};
++        u64 epoch = ~0ull;
++        u64 tick = ~0ull;
++        vk::ImageView color_view{};
++        vk::DescriptorSet set{};
++        u32 sampling = ~0u;
++        bool valid = false;
++    };
++    TextureBindMemo tex_memo;
++    struct UtilityBindMemo {
++        u64 epoch = ~0ull;
++        u64 tick = ~0ull;
++        vk::ImageView color_view{};
++        vk::DescriptorSet set{};
++        u32 mode = ~0u;
++    };
++    UtilityBindMemo util_memo;
++
+     /// Binds the PICA shadow cube required for shadow mapping
+     void BindShadowCube(const Pica::TexturingRegs::FullTextureConfig& texture,
+                         vk::DescriptorSet texture_set);
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index 4bf1f93..787338f 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -390,6 +390,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
+ }
+ 
+ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
++    if (last_pipeline && VideoCore::BindMemoEnabled() &&
++        std::memcmp(&last_pipeline_state, &info.state, sizeof(info.state)) == 0) {
++        return last_pipeline;
++    }
+ 
+     u64 hash = info.Hash();
+     u64 optimized_hash = info.state.OptimizedHash(parent.instance);
+@@ -426,7 +430,9 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
+         AppendPLConfig(pl_cache, entry, hash);
+     }
+ 
+-    return it.value().get();
++    std::memcpy(&last_pipeline_state, &info.state, sizeof(info.state));
++    last_pipeline = it.value().get();
++    return last_pipeline;
+ }
+ 
+ void ShaderDiskCache::WaitLoadCachedPipelines() {
+@@ -1506,6 +1512,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+     auto cleanup_on_error = [&]() {
+         graphics_pipelines.clear();
+         loaded_cached_pipelines.clear();
++        last_pipeline = nullptr;
+     };
+ 
+     LOG_INFO(Render_Vulkan, "Loading PL disk shader cache for title {:016X}", title_id);
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+index 0b1925e..500281e 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+@@ -363,6 +363,10 @@ private:
+         graphics_pipelines;
+     std::unordered_set<u64> known_graphic_pipelines;
+     std::vector<GraphicsPipeline*> loaded_cached_pipelines;
++    // GammaOS: the pipeline of the previous GetPipeline call and its state, so a draw with the
++    // same state skips both hashes and the lookups.
++    StaticPipelineInfo last_pipeline_state{};
++    GraphicsPipeline* last_pipeline = nullptr;
+ };
+ 
+ } // namespace Vulkan
+\ No newline at end of file
