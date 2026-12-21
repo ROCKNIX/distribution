@@ -21,3 +21,25 @@ workspace.windowAdded.connect(window => {
     window.captionChanged.connect(() => place(window));
     window.fullScreenChanged.connect(() => place(window));
 });
+
+const recent = [];
+
+function forget(window) {
+    const index = recent.indexOf(window);
+    if (index >= 0) {
+        recent.splice(index, 1);
+    }
+}
+
+workspace.windowActivated.connect(window => {
+    if (window) {
+        forget(window);
+        recent.push(window);
+    }
+});
+workspace.windowRemoved.connect(window => {
+    forget(window);
+    if (!workspace.activeWindow && recent.length) {
+        workspace.activeWindow = recent[recent.length - 1];
+    }
+});
