@@ -1,0 +1,472 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: extended dynamic state on the Arm driver
+
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 4f017c9..64c5894 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -38,9 +38,19 @@ vk::ShaderStageFlagBits MakeShaderStage(std::size_t index) {
+ }
+ 
+ u64 StaticPipelineInfo::OptimizedHash(const Instance& instance) const {
+-    u64 info_hash = Common::HashCombine(
+-        shader_ids[0], shader_ids[1], shader_ids[2], Common::ComputeStructHash64(vertex_layout),
+-        Common::ComputeStructHash64(attachments), Common::ComputeStructHash64(blending));
++    u64 info_hash = Common::HashCombine(shader_ids[0], shader_ids[1], shader_ids[2],
++                                        Common::ComputeStructHash64(attachments));
++    // GammaOS: state the driver takes dynamically does not split pipelines.
++    if (!instance.IsDynamicVertexInputSupported()) {
++        info_hash = Common::HashCombine(info_hash, Common::ComputeStructHash64(vertex_layout));
++    }
++    if (!instance.IsDynamicBlendSupported()) {
++        info_hash = Common::HashCombine(info_hash, Common::ComputeStructHash64(blending));
++    } else if (!instance.IsDynamicLogicOpSupported()) {
++        // the logic op stays baked in: it is on only while blending is off
++        info_hash = Common::HashCombine(info_hash, static_cast<u64>(blending.logic_op),
++                                        static_cast<u64>(blending.blend_enable));
++    }
+ 
+     if (!instance.IsExtendedDynamicStateSupported()) {
+         info_hash = Common::HashCombine(info_hash, Common::ComputeStructHash64(rasterization),
+@@ -63,6 +73,79 @@ u16 PipelineInfo::GetFinalColorWriteMask(const Instance& instance) {
+     return color_write_mask;
+ }
+ 
++ResolvedBlend ResolveBlend(const Instance& instance, PipelineInfo& info) {
++    // GammaOS: blending with Add, One and Zero for color and alpha writes the source unchanged,
++    // and so does logic op Copy. Enabled, either one makes the GPU read the destination back for
++    // every covered pixel (expensive at 2x and above on Adreno 6xx); turn them off.
++    using Pica::FramebufferRegs;
++    const auto& bl = info.state.blending;
++    const bool blend_is_copy =
++        bl.color_blend_eq.Value() == FramebufferRegs::BlendEquation::Add &&
++        bl.alpha_blend_eq.Value() == FramebufferRegs::BlendEquation::Add &&
++        bl.src_color_blend_factor.Value() == FramebufferRegs::BlendFactor::One &&
++        bl.src_alpha_blend_factor.Value() == FramebufferRegs::BlendFactor::One &&
++        bl.dst_color_blend_factor.Value() == FramebufferRegs::BlendFactor::Zero &&
++        bl.dst_alpha_blend_factor.Value() == FramebufferRegs::BlendFactor::Zero;
++    ResolvedBlend rb;
++    rb.blend_on = bl.blend_enable && !blend_is_copy;
++    rb.logic_on = !bl.blend_enable && !instance.NeedsLogicOpEmulation() &&
++                  bl.logic_op != FramebufferRegs::LogicOp::Copy;
++    rb.equation = vk::ColorBlendEquationEXT{
++        .srcColorBlendFactor = PicaToVK::BlendFunc(bl.src_color_blend_factor),
++        .dstColorBlendFactor = PicaToVK::BlendFunc(bl.dst_color_blend_factor),
++        .colorBlendOp = PicaToVK::BlendEquation(bl.color_blend_eq),
++        .srcAlphaBlendFactor = PicaToVK::BlendFunc(bl.src_alpha_blend_factor),
++        .dstAlphaBlendFactor = PicaToVK::BlendFunc(bl.dst_alpha_blend_factor),
++        .alphaBlendOp = PicaToVK::BlendEquation(bl.alpha_blend_eq),
++    };
++    // Blending with min/max equations is emulated in the fragment shader (upstream 2127), so
++    // the fixed-function blend must leave the incoming fragment colour as it is.
++    if (bl.rgb_blend_emulation) {
++        rb.equation.srcColorBlendFactor = vk::BlendFactor::eOne;
++        rb.equation.dstColorBlendFactor = vk::BlendFactor::eZero;
++        rb.equation.colorBlendOp = vk::BlendOp::eAdd;
++    }
++    if (bl.alpha_blend_emulation) {
++        rb.equation.srcAlphaBlendFactor = vk::BlendFactor::eOne;
++        rb.equation.dstAlphaBlendFactor = vk::BlendFactor::eZero;
++        rb.equation.alphaBlendOp = vk::BlendOp::eAdd;
++    }
++    rb.write_mask = static_cast<vk::ColorComponentFlags>(info.GetFinalColorWriteMask(instance));
++    rb.logic_op = PicaToVK::LogicOp(bl.logic_op);
++    return rb;
++}
++
++u32 BuildVertexInput2(const Instance& instance, const VertexLayout& layout,
++                      std::array<vk::VertexInputBindingDescription2EXT, MAX_VERTEX_BINDINGS>& bindings,
++                      std::array<vk::VertexInputAttributeDescription2EXT, MAX_VERTEX_ATTRIBUTES>& attributes) {
++    const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
++    for (u32 i = 0; i < layout.binding_count; i++) {
++        const auto& binding = layout.bindings[i];
++        bindings[i] = vk::VertexInputBindingDescription2EXT{
++            .binding = binding.binding,
++            .stride = Common::AlignUp(binding.byte_count.Value(), stride_alignment),
++            .inputRate = binding.fixed.Value() ? vk::VertexInputRate::eInstance
++                                               : vk::VertexInputRate::eVertex,
++            .divisor = 1,
++        };
++    }
++    for (u32 i = 0; i < layout.attribute_count; i++) {
++        const auto& attr = layout.attributes[i];
++        const FormatTraits& traits = instance.GetTraits(attr.type, attr.size);
++        attributes[i] = vk::VertexInputAttributeDescription2EXT{
++            .location = attr.location,
++            .binding = attr.binding,
++            .format = traits.native,
++            .offset = attr.offset,
++        };
++        if (traits.needs_emulation) {
++            const FormatTraits& comp_four_traits = instance.GetTraits(attr.type, 4);
++            attributes[i].format = comp_four_traits.native;
++        }
++    }
++    return layout.binding_count;
++}
++
+ Shader::Shader(const Instance& instance) : device{instance.GetDevice()} {}
+ 
+ Shader::Shader(const Instance& instance, vk::ShaderStageFlagBits stage, std::string code)
+@@ -279,10 +362,14 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+         }
+     }
+ 
++    // GammaOS: with the vertex input dynamic the pipeline carries no layout (set per bind).
++    const bool static_vertex_input = !instance.IsDynamicVertexInputSupported();
+     const vk::PipelineVertexInputStateCreateInfo vertex_input_info = {
+-        .vertexBindingDescriptionCount = info.state.vertex_layout.binding_count,
++        .vertexBindingDescriptionCount =
++            static_vertex_input ? info.state.vertex_layout.binding_count : 0u,
+         .pVertexBindingDescriptions = bindings.data(),
+-        .vertexAttributeDescriptionCount = info.state.vertex_layout.attribute_count,
++        .vertexAttributeDescriptionCount =
++            static_vertex_input ? info.state.vertex_layout.attribute_count : 0u,
+         .pVertexAttributeDescriptions = attributes.data(),
+     };
+ 
+@@ -307,42 +394,21 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+         .minSampleShading = 1.0f,
+     };
+ 
+-    const auto& blending = info.state.blending;
+-    auto src_color_factor = PicaToVK::BlendFunc(blending.src_color_blend_factor);
+-    auto dst_color_factor = PicaToVK::BlendFunc(blending.dst_color_blend_factor);
+-    auto color_op = PicaToVK::BlendEquation(blending.color_blend_eq);
+-    auto src_alpha_factor = PicaToVK::BlendFunc(blending.src_alpha_blend_factor);
+-    auto dst_alpha_factor = PicaToVK::BlendFunc(blending.dst_alpha_blend_factor);
+-    auto alpha_op = PicaToVK::BlendEquation(blending.alpha_blend_eq);
+-
+-    // Blending with min/max equations is emulated in the fragment shader so
+-    // configure blending to not modify the incoming fragment color.
+-    if (blending.rgb_blend_emulation) {
+-        src_color_factor = vk::BlendFactor::eOne;
+-        dst_color_factor = vk::BlendFactor::eZero;
+-        color_op = vk::BlendOp::eAdd;
+-    }
+-    if (blending.alpha_blend_emulation) {
+-        src_alpha_factor = vk::BlendFactor::eOne;
+-        dst_alpha_factor = vk::BlendFactor::eZero;
+-        alpha_op = vk::BlendOp::eAdd;
+-    }
+-
++    const ResolvedBlend rb = ResolveBlend(instance, info);
+     const vk::PipelineColorBlendAttachmentState colorblend_attachment = {
+-        .blendEnable = blending.blend_enable,
+-        .srcColorBlendFactor = src_color_factor,
+-        .dstColorBlendFactor = dst_color_factor,
+-        .colorBlendOp = color_op,
+-        .srcAlphaBlendFactor = src_alpha_factor,
+-        .dstAlphaBlendFactor = dst_alpha_factor,
+-        .alphaBlendOp = alpha_op,
+-        .colorWriteMask =
+-            static_cast<vk::ColorComponentFlags>(info.GetFinalColorWriteMask(instance)),
++        .blendEnable = rb.blend_on,
++        .srcColorBlendFactor = rb.equation.srcColorBlendFactor,
++        .dstColorBlendFactor = rb.equation.dstColorBlendFactor,
++        .colorBlendOp = rb.equation.colorBlendOp,
++        .srcAlphaBlendFactor = rb.equation.srcAlphaBlendFactor,
++        .dstAlphaBlendFactor = rb.equation.dstAlphaBlendFactor,
++        .alphaBlendOp = rb.equation.alphaBlendOp,
++        .colorWriteMask = rb.write_mask,
+     };
+ 
+     const vk::PipelineColorBlendStateCreateInfo color_blending = {
+-        .logicOpEnable = !info.state.blending.blend_enable && !instance.NeedsLogicOpEmulation(),
+-        .logicOp = PicaToVK::LogicOp(info.state.blending.logic_op),
++        .logicOpEnable = rb.logic_on,
++        .logicOp = rb.logic_op,
+         .attachmentCount = 1,
+         .pAttachments = &colorblend_attachment,
+         .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
+@@ -369,7 +435,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+         .pScissors = &scissor,
+     };
+ 
+-    boost::container::static_vector<vk::DynamicState, 14> dynamic_states = {
++    boost::container::static_vector<vk::DynamicState, 22> dynamic_states = {
+         vk::DynamicState::eViewport,           vk::DynamicState::eScissor,
+         vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
+         vk::DynamicState::eStencilReference,   vk::DynamicState::eBlendConstants,
+@@ -384,6 +450,21 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+         };
+         dynamic_states.insert(dynamic_states.end(), extended.begin(), extended.end());
+     }
++    // GammaOS: blend and vertex input taken dynamically (Arm driver, see Instance).
++    if (instance.IsDynamicBlendSupported()) {
++        constexpr std::array blend = {
++            vk::DynamicState::eColorBlendEnableEXT, vk::DynamicState::eColorBlendEquationEXT,
++            vk::DynamicState::eColorWriteMaskEXT,
++        };
++        dynamic_states.insert(dynamic_states.end(), blend.begin(), blend.end());
++    }
++    if (instance.IsDynamicLogicOpSupported()) {
++        dynamic_states.push_back(vk::DynamicState::eLogicOpEnableEXT);
++        dynamic_states.push_back(vk::DynamicState::eLogicOpEXT);
++    }
++    if (instance.IsDynamicVertexInputSupported()) {
++        dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
++    }
+ 
+     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
+         .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index 229a9d7..0bcd6a0 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -314,6 +314,23 @@ struct Shader : public Common::AsyncHandle {
+     std::string program;
+ };
+ 
++// GammaOS dynamic blend state: what the pipeline would have baked in, resolved once per bind
++// for vkCmdSetColorBlend*/LogicOp* when the driver takes them dynamically.
++struct ResolvedBlend {
++    bool blend_on = false;
++    bool logic_on = false;
++    vk::ColorBlendEquationEXT equation{};
++    vk::ColorComponentFlags write_mask{};
++    vk::LogicOp logic_op = vk::LogicOp::eCopy;
++};
++ResolvedBlend ResolveBlend(const Instance& instance, PipelineInfo& info);
++
++// GammaOS dynamic vertex input: the layout as vkCmdSetVertexInputEXT takes it. Returns the
++// binding count; attribute count is info.attribute_count.
++u32 BuildVertexInput2(const Instance& instance, const VertexLayout& layout,
++                      std::array<vk::VertexInputBindingDescription2EXT, MAX_VERTEX_BINDINGS>& bindings,
++                      std::array<vk::VertexInputAttributeDescription2EXT, MAX_VERTEX_ATTRIBUTES>& attributes);
++
+ class GraphicsPipeline : public Common::AsyncHandle {
+ public:
+     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 3fff4a8..79158fb 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -467,9 +467,45 @@ bool Instance::CreateDevice() {
+         add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, is_qualcomm || is_turnip,
+                       "it is broken on Qualcomm drivers");
+     const bool has_portability_subset = add_extension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
++    // GammaOS: the Arm blocklist dates from old Mali drivers. On the RG DS (Mali-G52, driver
++    // 25.0.0) one pipeline build costs 90 to 390 ms, and without extended dynamic state the
++    // cull, depth and stencil state are part of the pipeline key, so the same shaders get
++    // rebuilt for every fixed state pairing. persist.gammaos.azahar_nano.mali_eds=0 restores
++    // the blocklist on Arm drivers.
++    const bool mali_eds = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.mali_eds", v);
++        return v[0] != '0';
++    }();
+     const bool has_extended_dynamic_state =
+-        add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, is_arm || is_qualcomm,
+-                      "it is broken on Qualcomm and ARM drivers");
++        add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
++                      is_qualcomm || (is_arm && !mali_eds),
++                      "it is broken on Qualcomm and old Arm drivers");
++    // GammaOS: on the Arm driver the blend state, colour write mask, logic op and the vertex
++    // input layout become dynamic too (extended_dynamic_state 2 and 3, vertex_input_dynamic_state),
++    // so a shader pair needs one pipeline instead of one per fixed state pairing. Other
++    // drivers keep their known behaviour (Turnip on the Duo Lite builds pipelines in
++    // milliseconds, nothing to gain there yet).
++    // persist.gammaos.azahar_nano.mali_dyn_blend (default on) and mali_dyn_vi (default off:
++    // the Mali-G52 25.0.0 driver lost the device under dynamic vertex input on the first
++    // cold run, under investigation) pick the two groups separately.
++    const auto propOn = [](const char* name, bool def) {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get(name, v);
++        return v[0] ? v[0] != '0' : def;
++    };
++    const bool want_more_dynamic = is_arm && mali_eds && has_extended_dynamic_state;
++    const bool want_dyn_blend =
++        want_more_dynamic && propOn("persist.gammaos.azahar_nano.mali_dyn_blend", true);
++    const bool want_dyn_vi =
++        want_more_dynamic && propOn("persist.gammaos.azahar_nano.mali_dyn_vi", false);
++    const bool has_eds2 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
++                                        !want_dyn_blend, "it is only used on Arm drivers");
++    const bool has_eds3 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
++                                        !want_dyn_blend, "it is only used on Arm drivers");
++    const bool has_vertex_input_dynamic =
++        add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, !want_dyn_vi,
++                      "it is only used on Arm drivers");
+     const bool has_custom_border_color =
+         add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, is_qualcomm,
+                       "it is broken on most Qualcomm driver versions");
+@@ -553,6 +589,9 @@ bool Instance::CreateDevice() {
+         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
+         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
+         vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{},
++        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT{},
++        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{},
++        vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT{},
+     };
+ 
+ #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
+@@ -610,6 +649,51 @@ bool Instance::CreateDevice() {
+         device_chain.unlink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+     }
+ 
++    // GammaOS dynamic blend (enable, equation, write mask) and, separately, dynamic logic op
++    // (enable and op): each needs all of its feature bits, the draw path sets each group
++    // together. The Mali-G52 driver 25.0.0 offers the blend group without the logic op one.
++    dynamic_blend = false;
++    dynamic_logic_op = false;
++    if (has_eds3 && extended_dynamic_state) {
++        const auto& f3 = feature_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
++        auto& d3 = device_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
++        LOG_INFO(Render_Vulkan,
++                 "eds3 features: blend enable {} equation {} write mask {} logic op enable {}",
++                 f3.extendedDynamicState3ColorBlendEnable, f3.extendedDynamicState3ColorBlendEquation,
++                 f3.extendedDynamicState3ColorWriteMask, f3.extendedDynamicState3LogicOpEnable);
++        if (f3.extendedDynamicState3ColorBlendEnable && f3.extendedDynamicState3ColorBlendEquation &&
++            f3.extendedDynamicState3ColorWriteMask) {
++            dynamic_blend = true;
++            d3.extendedDynamicState3ColorBlendEnable = true;
++            d3.extendedDynamicState3ColorBlendEquation = true;
++            d3.extendedDynamicState3ColorWriteMask = true;
++        }
++        if (has_eds2 && f3.extendedDynamicState3LogicOpEnable &&
++            feature_chain.get<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>()
++                .extendedDynamicState2LogicOp) {
++            dynamic_logic_op = true;
++            d3.extendedDynamicState3LogicOpEnable = true;
++            device_chain.get<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>()
++                .extendedDynamicState2LogicOp = true;
++        }
++    }
++    if (!dynamic_logic_op) {
++        device_chain.unlink<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
++    }
++    if (!dynamic_blend && !dynamic_logic_op) {
++        device_chain.unlink<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
++    }
++    dynamic_vertex_input = false;
++    if (has_vertex_input_dynamic && extended_dynamic_state) {
++        FEAT_SET(vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT, vertexInputDynamicState,
++                 dynamic_vertex_input)
++    }
++    if (!dynamic_vertex_input) {
++        device_chain.unlink<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>();
++    }
++    LOG_INFO(Render_Vulkan, "dynamic state: eds1 {} blend {} logic op {} vertex input {}",
++             extended_dynamic_state, dynamic_blend, dynamic_logic_op, dynamic_vertex_input);
++
+     if (has_custom_border_color) {
+         FEAT_SET(vk::PhysicalDeviceCustomBorderColorFeaturesEXT, customBorderColors,
+                  custom_border_color)
+diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
+index 2be2ad4..3478c67 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -143,6 +143,23 @@ public:
+         return extended_dynamic_state;
+     }
+ 
++    /// GammaOS: blend enable, blend equation, colour write mask and logic op are dynamic
++    /// (VK_EXT_extended_dynamic_state3 plus the logic op of VK_EXT_extended_dynamic_state2),
++    /// so they leave the pipeline key.
++    bool IsDynamicBlendSupported() const {
++        return dynamic_blend;
++    }
++
++    /// GammaOS: logic op enable and op are dynamic (extended_dynamic_state 2 and 3).
++    bool IsDynamicLogicOpSupported() const {
++        return dynamic_logic_op;
++    }
++
++    /// GammaOS: the vertex input layout is dynamic (VK_EXT_vertex_input_dynamic_state).
++    bool IsDynamicVertexInputSupported() const {
++        return dynamic_vertex_input;
++    }
++
+     /// Returns true when VK_EXT_custom_border_color is supported
+     bool IsCustomBorderColorSupported() const {
+         return custom_border_color;
+@@ -353,6 +370,9 @@ protected:
+     u32 min_vertex_stride_alignment{1};
+     bool timeline_semaphores{};
+     bool extended_dynamic_state{};
++    bool dynamic_blend{};
++    bool dynamic_logic_op{};
++    bool dynamic_vertex_input{};
+     bool custom_border_color{};
+     bool index_type_uint8{};
+     bool null_descriptor{};
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 4d1afcc..ce6bc29 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -551,13 +551,74 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
+ 
+     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
+     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
++    // GammaOS dynamic blend and vertex input (Arm driver): resolved here, set in the lambda
++    // when they changed since the last bind.
++    const bool dyn_blend = instance.IsDynamicBlendSupported();
++    const bool dyn_logic = instance.IsDynamicLogicOpSupported();
++    const bool dyn_vi = instance.IsDynamicVertexInputSupported();
++    const bool set_blend =
++        dyn_blend && (is_dirty || std::memcmp(&current_info.state.blending, &info.state.blending,
++                                              sizeof(BlendingState)) != 0);
++    // mali_dyn_vi=2: set the layout on every bind (rules the dirty tracking in or out of a
++    // driver fault seen with the state set only on change).
++    static const bool vi_every_bind = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.mali_dyn_vi", v);
++        return v[0] == '2';
++    }();
++    const bool set_vi =
++        dyn_vi && (is_dirty || vi_every_bind ||
++                   std::memcmp(&current_info.state.vertex_layout, &info.state.vertex_layout,
++                               sizeof(VertexLayout)) != 0);
++    // The payload for those two exists only when something is set: the lambda below is
++    // copied into the scheduler's command chunk for every draw, and carrying the vertex
++    // input arrays by value cost the Turnip path about 3 fps on a draw heavy scene.
++    struct DynamicExtras {
++        ResolvedBlend rb{};
++        std::array<vk::VertexInputBindingDescription2EXT, MAX_VERTEX_BINDINGS> vi_bindings{};
++        std::array<vk::VertexInputAttributeDescription2EXT, MAX_VERTEX_ATTRIBUTES> vi_attributes{};
++        u32 vi_binding_count = 0, vi_attribute_count = 0;
++    };
++    std::shared_ptr<DynamicExtras> extras;
++    if (set_blend || set_vi) {
++        extras = std::make_shared<DynamicExtras>();
++        if (set_blend) {
++            extras->rb = ResolveBlend(instance, info);
++        }
++        if (set_vi) {
++            extras->vi_binding_count = BuildVertexInput2(instance, info.state.vertex_layout,
++                                                         extras->vi_bindings, extras->vi_attributes);
++            extras->vi_attribute_count = info.state.vertex_layout.attribute_count;
++        }
++    }
+     scheduler.Record([this, is_dirty, pipeline_dirty, pipeline,
+                       current_dynamic = current_info.dynamic_info, dynamic = info.dynamic_info,
+                       descriptor_sets = bound_descriptor_sets, offsets = offsets,
+                       current_rasterization = current_info.state.rasterization,
+                       current_depth_stencil = current_info.state.depth_stencil,
+                       rasterization = info.state.rasterization,
+-                      depth_stencil = info.state.depth_stencil](vk::CommandBuffer cmdbuf) {
++                      depth_stencil = info.state.depth_stencil, set_blend, dyn_logic, set_vi,
++                      extras](vk::CommandBuffer cmdbuf) {
++        if (set_blend) {
++            const ResolvedBlend& rb = extras->rb;
++            const vk::Bool32 blend_on = rb.blend_on ? VK_TRUE : VK_FALSE;
++            cmdbuf.setColorBlendEnableEXT(0, vk::ArrayProxy<const vk::Bool32>{1, &blend_on});
++            cmdbuf.setColorBlendEquationEXT(
++                0, vk::ArrayProxy<const vk::ColorBlendEquationEXT>{1, &rb.equation});
++            cmdbuf.setColorWriteMaskEXT(
++                0, vk::ArrayProxy<const vk::ColorComponentFlags>{1, &rb.write_mask});
++            if (dyn_logic) {
++                cmdbuf.setLogicOpEnableEXT(rb.logic_on ? VK_TRUE : VK_FALSE);
++                cmdbuf.setLogicOpEXT(rb.logic_op);
++            }
++        }
++        if (set_vi) {
++            cmdbuf.setVertexInputEXT(
++                vk::ArrayProxy<const vk::VertexInputBindingDescription2EXT>{
++                    extras->vi_binding_count, extras->vi_bindings.data()},
++                vk::ArrayProxy<const vk::VertexInputAttributeDescription2EXT>{
++                    extras->vi_attribute_count, extras->vi_attributes.data()});
++        }
+         if (dynamic.viewport != current_dynamic.viewport || is_dirty) {
+             const vk::Viewport vk_viewport = {
+                 .x = static_cast<f32>(dynamic.viewport.left),

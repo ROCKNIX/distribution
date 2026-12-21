@@ -1,0 +1,213 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: vertex upload cache
+
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c555b88..b18e7c1 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -422,6 +422,77 @@ bool RasterizerVulkan::SetupVertexArray() {
+         // Align stride up if required by Vulkan implementation.
+         const u32 aligned_stride =
+             Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
++
++        // GammaOS vertex cache: when this loader's data is byte-identical to what an earlier
++        // draw uploaded in the current lap of the stream buffer, bind that copy instead of
++        // copying again (static meshes drawn every frame, like skinned characters whose
++        // bones change only the uniforms).
++        // persist.gammaos.azahar_nano.vtx_cache=0 turns it off.
++        // Off by default with the asynchronous GPU worker: there the hash costs more than the
++        // dedupe saves (Kirby +0.5 to 0.9 fps without it); vtx_cache=1 forces it on.
++        static const bool vtx_cache = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("persist.gammaos.azahar_nano.vtx_cache", v);
++            if (v[0] == '0' || v[0] == '1') {
++                return v[0] == '1';
++            }
++            char a[PROP_VALUE_MAX] = {};
++            GammaGameProp::Get("async_gpu", a);
++            return !(a[0] >= '1' && a[0] <= '3');
++        }();
++        constexpr u32 MinCachedBytes = 1024;
++        u64 data_hash = 0;
++        u64 cache_key = 0;
++        if (vtx_cache && data_size >= MinCachedBytes && src_size >= data_size) {
++            if (vertex_cache_lap != stream_buffer.Lap() || vertex_cache.size() > 8192) {
++                vertex_cache.clear();
++                vertex_cache_lap = stream_buffer.Lap();
++            }
++            cache_key = (static_cast<u64>(data_addr) << 32) ^ (static_cast<u64>(data_size) << 8) ^
++                        aligned_stride;
++            const auto it = vertex_cache.find(cache_key);
++            if (it != vertex_cache.end() && it->second.hash == data_hash) {
++                // Debug: persist.gammaos.azahar_nano.vtx_cache_verify=1 compares the reused
++                // copy with the game's data byte for byte and counts any difference.
++                static const bool verify = [] {
++                    char v[PROP_VALUE_MAX] = {};
++                    __system_property_get("persist.gammaos.azahar_nano.vtx_cache_verify", v);
++                    return v[0] == '1';
++                }();
++                if (verify) {
++                    static u64 checked = 0, bad = 0;
++                    const u8* copy = stream_buffer.MappedBase() + it->second.offset;
++                    bool same = true;
++                    if (aligned_stride == loader.byte_count) {
++                        same = std::memcmp(copy, src_ptr, data_size) == 0;
++                    } else {
++                        for (u32 v = 0; v < vertex_num && same; v++) {
++                            same = std::memcmp(copy + v * aligned_stride,
++                                               src_ptr + v * loader.byte_count,
++                                               loader.byte_count) == 0;
++                        }
++                    }
++                    ++checked;
++                    if (!same) {
++                        ++bad;
++                        LOG_ERROR(Render_Vulkan, "vertex cache: stale copy at {:X} for {:08X}+{}",
++                                  it->second.offset, data_addr, data_size);
++                    }
++                    if ((checked & 4095) == 0) {
++                        LOG_INFO(Render_Vulkan, "vertex cache verify: {} reuses checked, {} stale",
++                                 checked, bad);
++                    }
++                }
++                VertexBinding& binding = layout.bindings[layout.binding_count];
++                binding.binding.Assign(layout.binding_count);
++                binding.fixed.Assign(0);
++                binding.byte_count.Assign(loader.byte_count);
++                binding_offsets[layout.binding_count++] = it->second.offset;
++                // The ring must not overwrite that copy before this draw has run.
++                stream_buffer.Touch(it->second.offset);
++                continue;
++            }
++        }
+         // GammaOS deferred copy (asynchronous GPU worker, mode 3): the bytes come from the
+         // submit-time snapshot, which nothing changes any more, and the stream buffer is
+         // coherent, so the copy itself runs on the Vulkan worker thread (which has slack)
+@@ -605,6 +676,11 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
+         // Do not draw anything if the vertex array is invalid.
+         return true;
+     }
++    // GammaOS: every stream buffer allocation of this draw (vertices, fixed attributes and the
++    // index array, which is allocated after the render pass begins) must fit before the ring
++    // wraps: a wrap inside the pass can submit and end it (see StreamBuffer::Reserve).
++    stream_buffer.Reserve(vertex_info.vs_input_size + 16 + 17 * sizeof(Common::Vec4f) +
++                          (is_indexed ? regs.pipeline.num_vertices * 2 + 2 : 0) + 64);
+         if (!SetupVertexArray()) {
+             return true; // skipped: a buffer outside memory
+         }
+@@ -914,6 +990,11 @@ void RasterizerVulkan::PrepareUberDraw(u32& variant_key, std::array<u32, 16>& te
+ }
+ 
+ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
++    if (!accelerate && !vertex_batch.empty()) {
++        // The software vertices are allocated inside the render pass: wrap before it.
++        stream_buffer.Reserve(static_cast<u32>(vertex_batch.size() * sizeof(HardwareVertex)) +
++                              sizeof(HardwareVertex));
++    }
+     MICROPROFILE_SCOPE(Vulkan_Drawing);
+     // GammaOS shader reuse: decided before SyncDrawState, whose uniform sync resets the dirty
+     // register table (deciding after it reused a stale fragment shader for every draw).
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 90fab01..5787b2b 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -180,6 +180,13 @@ private:
+     PipelineInfo pipeline_info{};
+ 
+     StreamBuffer stream_buffer;     ///< Vertex+Index buffer
++    // GammaOS vertex cache (see SetupVertexArray): uploaded loader data of the current lap.
++    struct CachedVertices {
++        u64 hash;
++        u32 offset;
++    };
++    std::unordered_map<u64, CachedVertices> vertex_cache;
++    u64 vertex_cache_lap = ~0ull;
+     StreamBuffer uniform_buffer;    ///< Uniform buffer
+     StreamBuffer texture_buffer;    ///< Texture buffer
+     StreamBuffer texture_lf_buffer; ///< Texture Light-Fog buffer
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+index 640b8f7..7467df2 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+@@ -127,6 +127,7 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
+     if (offset + size > stream_buffer_size) {
+         // The buffer would overflow, save the amount of used watches and reset the state.
+         invalidate = true;
++        ++lap;
+         invalidation_mark = current_watch_cursor;
+         current_watch_cursor = 0;
+         offset = 0;
+@@ -143,6 +144,29 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
+     return std::make_tuple(mapped + offset, offset, invalidate);
+ }
+ 
++void StreamBuffer::Touch(u32 offset) {
++    // Watches of this lap are in commit order with increasing upper bounds; the one holding
++    // `offset` is the first whose upper bound lies above it.
++    const auto begin = current_watches.begin();
++    const auto end = begin + static_cast<std::ptrdiff_t>(current_watch_cursor);
++    const auto it = std::upper_bound(begin, end, static_cast<u64>(offset),
++                                     [](u64 value, const Watch& w) { return value < w.upper_bound; });
++    if (it != end) {
++        it->tick = std::max(it->tick, scheduler.CurrentTick());
++    }
++}
++
++void StreamBuffer::Reserve(u32 size) {
++    if (offset + size > stream_buffer_size) {
++        Map(size, 0); // wraps (and waits) here
++        mapped_size = 0;
++        return;
++    }
++    // Without a wrap the allocations that follow can still reach regions of the previous lap
++    // whose work is not submitted yet; waiting on them submits, so do it now, not inside them.
++    WaitPendingOperations(offset + size);
++}
++
+ void StreamBuffer::Commit(u32 size) {
+     if (!is_coherent && type == BufferType::Stream) {
+         size = Common::AlignUp(size, instance.NonCoherentAtomSize());
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.h b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+index 82912cd..601024a 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.h
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+@@ -37,11 +37,31 @@ public:
+      */
+     std::tuple<u8*, u32, bool> Map(u32 size, u64 alignment);
+ 
++    /// GammaOS: how many times the ring has wrapped. Data committed in the current lap stays
++    /// in place (and readable by later draws) until the ring wraps again.
+     /// GammaOS: host writes need no explicit clean (deferred copies may land after Commit).
+     bool IsCoherent() const noexcept {
+         return is_coherent;
+     }
+ 
++    u64 Lap() const noexcept {
++        return lap;
++    }
++
++    /// GammaOS: data committed earlier in this lap at `offset` is used again by work recorded
++    /// now: keep it until that work completes (the wrap waits on it before overwriting).
++    void Touch(u32 offset);
++
++    /// GammaOS: makes sure the next `size` bytes (allocated by Maps before the next wrap) fit
++    /// without wrapping, wrapping now if they would not. Called before a render pass begins:
++    /// a wrap inside one may have to submit (to wait for reused data) and end the pass.
++    void Reserve(u32 size);
++
++    /// GammaOS debug: the host view of the buffer.
++    const u8* MappedBase() const noexcept {
++        return mapped;
++    }
++
+     /// Ensures that "size" bytes of memory are available to the GPU, potentially recording a copy.
+     void Commit(u32 size);
+ 
+@@ -86,6 +106,7 @@ private:
+     std::vector<Watch> previous_watches; ///< Watches used in the previous iteration.
+     std::size_t wait_cursor{};           ///< Last watch being waited for completion.
+     u64 wait_bound{};                    ///< Highest offset being watched for completion.
++    u64 lap = 0;
+ };
+ 
+ } // namespace Vulkan

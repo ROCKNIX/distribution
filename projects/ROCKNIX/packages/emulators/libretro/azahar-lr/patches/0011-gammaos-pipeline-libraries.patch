@@ -1,0 +1,286 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: pipelines linked from per stage libraries
+
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index e330085..4f017c9 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -115,6 +115,136 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
+     return wait_built;
+ }
+ 
++namespace {
++// GammaOS: pipeline library parts, kept for the life of the device (keyed by device + part key).
++struct LibraryCache {
++    std::mutex mutex;
++    std::unordered_map<u64, vk::Pipeline> parts;
++};
++LibraryCache& Libraries() {
++    static LibraryCache cache;
++    return cache;
++}
++template <typename... Ts>
++u64 KeyOf(u64 kind, const Ts&... values) {
++    u64 h = kind;
++    ((h = Common::HashCombine(h, Common::ComputeHash64(&values, sizeof(values)))), ...);
++    return h;
++}
++} // namespace
++
++vk::Pipeline GraphicsPipeline::LinkFromLibraries(
++    const vk::GraphicsPipelineCreateInfo& full,
++    const vk::PipelineVertexInputStateCreateInfo& vertex_input,
++    const vk::PipelineInputAssemblyStateCreateInfo& input_assembly,
++    const vk::PipelineViewportStateCreateInfo& viewport,
++    const vk::PipelineRasterizationStateCreateInfo& raster,
++    const vk::PipelineMultisampleStateCreateInfo& multisample,
++    const vk::PipelineDepthStencilStateCreateInfo& depth,
++    const vk::PipelineColorBlendStateCreateInfo& blend,
++    const vk::PipelineDynamicStateCreateInfo& dynamic,
++    std::span<const vk::PipelineShaderStageCreateInfo> stages_info, u32 stage_count) {
++    const vk::Device device = instance.GetDevice();
++    const u64 device_key = reinterpret_cast<u64>(static_cast<VkDevice>(device));
++    const auto& st = info.state;
++    // Shader stages by kind (VS + GS go to pre-rasterization, FS to the fragment part).
++    std::array<vk::PipelineShaderStageCreateInfo, MAX_SHADER_STAGES> pre{};
++    u32 pre_count = 0;
++    vk::PipelineShaderStageCreateInfo frag{};
++    bool has_frag = false;
++    for (u32 i = 0; i < stage_count; i++) {
++        if (stages_info[i].stage == vk::ShaderStageFlagBits::eFragment) {
++            frag = stages_info[i];
++            has_frag = true;
++        } else {
++            pre[pre_count++] = stages_info[i];
++        }
++    }
++    const u64 pass_key = KeyOf(0, st.attachments);
++    const u64 vi_key = KeyOf(1, st.vertex_layout, st.rasterization.topology.Value());
++    const u64 pre_key = KeyOf(2, st.shader_ids[0], st.shader_ids[2], raster.cullMode,
++                              raster.frontFace, raster.depthClampEnable, pass_key);
++    const u64 fs_key = KeyOf(3, st.shader_ids[1], st.depth_stencil, has_frag, pass_key);
++    const u64 out_key = KeyOf(4, st.blending, blend.pAttachments->colorWriteMask,
++                              blend.logicOpEnable, pass_key);
++
++    auto build_part = [&](u64 key, vk::GraphicsPipelineLibraryFlagsEXT part,
++                          vk::GraphicsPipelineCreateInfo ci) -> vk::Pipeline {
++        const u64 full_key = Common::HashCombine(device_key, key);
++        auto& cache = Libraries();
++        {
++            std::scoped_lock lock{cache.mutex};
++            if (auto it = cache.parts.find(full_key); it != cache.parts.end()) {
++                return it->second;
++            }
++        }
++        const vk::GraphicsPipelineLibraryCreateInfoEXT lib_info{.flags = part};
++        ci.pNext = &lib_info;
++        ci.flags |= vk::PipelineCreateFlagBits::eLibraryKHR;
++        const auto res = device.createGraphicsPipeline(pipeline_cache, ci);
++        if (res.result != vk::Result::eSuccess) {
++            LOG_ERROR(Render_Vulkan, "Pipeline library part {:X} failed: {}",
++                      static_cast<u32>(part), vk::to_string(res.result));
++            return {};
++        }
++        std::scoped_lock lock{cache.mutex};
++        auto [it, inserted] = cache.parts.try_emplace(full_key, res.value);
++        if (!inserted) {
++            // Another worker built the same part meanwhile: keep theirs.
++            device.destroyPipeline(res.value);
++        }
++        return it->second;
++    };
++
++    const vk::Pipeline vi = build_part(
++        vi_key, vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface,
++        vk::GraphicsPipelineCreateInfo{.pVertexInputState = &vertex_input,
++                                       .pInputAssemblyState = &input_assembly,
++                                       .pDynamicState = &dynamic});
++    const vk::Pipeline pr = build_part(
++        pre_key, vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders,
++        vk::GraphicsPipelineCreateInfo{.stageCount = pre_count,
++                                       .pStages = pre.data(),
++                                       .pViewportState = &viewport,
++                                       .pRasterizationState = &raster,
++                                       .pDynamicState = &dynamic,
++                                       .layout = full.layout,
++                                       .renderPass = full.renderPass});
++    const vk::Pipeline fs = build_part(
++        fs_key, vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader,
++        vk::GraphicsPipelineCreateInfo{.stageCount = has_frag ? 1u : 0u,
++                                       .pStages = &frag,
++                                       .pMultisampleState = &multisample,
++                                       .pDepthStencilState = &depth,
++                                       .pDynamicState = &dynamic,
++                                       .layout = full.layout,
++                                       .renderPass = full.renderPass});
++    const vk::Pipeline out = build_part(
++        out_key, vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentOutputInterface,
++        vk::GraphicsPipelineCreateInfo{.pMultisampleState = &multisample,
++                                       .pColorBlendState = &blend,
++                                       .pDynamicState = &dynamic,
++                                       .renderPass = full.renderPass});
++    if (!vi || !pr || !fs || !out) {
++        return {};
++    }
++    const std::array libs{vi, pr, fs, out};
++    const vk::PipelineLibraryCreateInfoKHR link_info{
++        .libraryCount = static_cast<u32>(libs.size()),
++        .pLibraries = libs.data(),
++    };
++    const vk::GraphicsPipelineCreateInfo link{
++        .pNext = &link_info,
++        .layout = full.layout,
++    };
++    const auto res = device.createGraphicsPipeline(pipeline_cache, link);
++    if (res.result != vk::Result::eSuccess) {
++        LOG_ERROR(Render_Vulkan, "Pipeline link failed: {}", vk::to_string(res.result));
++        return {};
++    }
++    return res.value;
++}
++
+ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+     MICROPROFILE_SCOPE(Vulkan_Pipeline);
+ 
+@@ -314,6 +444,24 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
+     }
+ 
++    // GammaOS: with graphics pipeline libraries (persist.gammaos.azahar_nano.gpl, on by
++    // default where the driver links fast) each part is built once and a new pipeline only
++    // links them: a new shader pairing no longer recompiles both shaders.
++    static const bool gpl_wanted = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.gpl", v);
++        return v[0] != '0';
++    }();
++    if (gpl_wanted && !fail_on_compile_required && instance.IsGraphicsPipelineLibrarySupported()) {
++        const vk::Pipeline linked = LinkFromLibraries(
++            pipeline_info, vertex_input_info, input_assembly, viewport_info, raster_state,
++            multisampling, depth_info, color_blending, dynamic_info, shader_stages, shader_count);
++        if (linked) {
++            pipeline = vk::UniquePipeline{linked, instance.GetDevice()};
++            MarkDone();
++            return true;
++        }
++    }
+     auto result = instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+         // Kind of pipeline: trivial vertex shader (software vertex path) with a fragment
+         // ubershader, trivial vertex shader with a generated fragment shader, or a PICA
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index b3d6793..229a9d7 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -326,6 +326,28 @@ public:
+ 
+     bool Build(bool fail_on_compile_required = false);
+ 
++    vk::Pipeline LinkFromLibraries(
++
++        const vk::GraphicsPipelineCreateInfo& full,
++
++        const vk::PipelineVertexInputStateCreateInfo& vertex_input,
++
++        const vk::PipelineInputAssemblyStateCreateInfo& input_assembly,
++
++        const vk::PipelineViewportStateCreateInfo& viewport,
++
++        const vk::PipelineRasterizationStateCreateInfo& raster,
++
++        const vk::PipelineMultisampleStateCreateInfo& multisample,
++
++        const vk::PipelineDepthStencilStateCreateInfo& depth,
++
++        const vk::PipelineColorBlendStateCreateInfo& blend,
++
++        const vk::PipelineDynamicStateCreateInfo& dynamic,
++
++        std::span<const vk::PipelineShaderStageCreateInfo> stages_info, u32 stage_count);
++
+     [[nodiscard]] vk::Pipeline Handle() const noexcept {
+         return *pipeline;
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index f9d910a..3fff4a8 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -405,12 +405,17 @@ bool Instance::CreateDevice() {
+         vk::PhysicalDeviceRobustness2FeaturesEXT,
+         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
+         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
+-        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
++        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
++        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
++        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
++        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
++        vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>();
+     const vk::StructureChain properties_chain =
+         physical_device
+             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
+                             vk::PhysicalDevicePortabilitySubsetPropertiesKHR,
+-                            vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>();
++                            vk::PhysicalDeviceExternalMemoryHostPropertiesEXT,
++                            vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+     const vk::PhysicalDeviceDriverProperties driver =
+         properties_chain.get<vk::PhysicalDeviceDriverProperties>();
+ 
+@@ -478,6 +483,10 @@ bool Instance::CreateDevice() {
+     const bool has_pipeline_creation_cache_control =
+         add_extension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME, is_nvidia,
+                       "it is broken on Nvidia drivers");
++    // GammaOS: graphics pipeline libraries (link a new shader pairing instead of compiling it).
++    const bool has_pipeline_library =
++        add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, false, "") &&
++        add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, false, "");
+     const bool has_fragment_shader_barycentric =
+         add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, is_moltenvk,
+                       "the PerVertexKHR attribute is not supported by MoltenVK");
+@@ -543,6 +552,7 @@ bool Instance::CreateDevice() {
+         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT{},
+         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
+         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
++        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{},
+     };
+ 
+ #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
+@@ -609,6 +619,15 @@ bool Instance::CreateDevice() {
+         device_chain.unlink<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>();
+     }
+ 
++    if (has_pipeline_library) {
++        FEAT_SET(vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT, graphicsPipelineLibrary,
++                 graphics_pipeline_library)
++        gpl_fast_linking = properties_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>()
++                               .graphicsPipelineLibraryFastLinking;
++    } else {
++        device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
++    }
++
+     if (has_pipeline_creation_cache_control) {
+         FEAT_SET(vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
+                  pipelineCreationCacheControl, pipeline_creation_cache_control)
+diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
+index 7997817..2be2ad4 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -168,6 +168,11 @@ public:
+         return image_format_list;
+     }
+ 
++    /// GammaOS: VK_EXT_graphics_pipeline_library with fast linking
++    bool IsGraphicsPipelineLibrarySupported() const {
++        return graphics_pipeline_library && gpl_fast_linking;
++    }
++
+     /// Returns true when VK_EXT_pipeline_creation_cache_control is supported
+     bool IsPipelineCreationCacheControlSupported() const {
+         return pipeline_creation_cache_control;
+@@ -356,6 +361,8 @@ protected:
+     bool create_renderpass2{};
+     bool depth_stencil_resolve{};
+     bool pipeline_creation_cache_control{};
++    bool graphics_pipeline_library{};
++    bool gpl_fast_linking{};
+     bool fragment_shader_barycentric{};
+     bool shader_stencil_export{};
+     bool external_memory_host{};

@@ -1,0 +1,385 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: compressed render targets, storage usage only when needed
+
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 3d4614d..ca1234f 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -699,6 +699,25 @@ typename T::Surface& RasterizerCache<T>::GetTextureSurface(
+     return slot_surfaces[surface_id];
+ }
+ 
++template <class T>
++typename T::Surface& RasterizerCache<T>::GetStorageTextureSurface(
++    const Pica::TexturingRegs::FullTextureConfig& config) {
++    const auto info = Pica::Texture::TextureInfo::FromPicaRegister(config.config, config.format);
++    const u32 max_level = MipLevels(info.width, info.height, config.config.lod.max_level) - 1;
++    const SurfaceId surface_id = GetTextureSurface(info, max_level);
++    EnsureStorage(surface_id);
++    return slot_surfaces[surface_id];
++}
++
++template <class T>
++void RasterizerCache<T>::EnsureStorage(SurfaceId surface_id) {
++    if (slot_surfaces[surface_id].EnsureStorage()) {
++        RemoveFramebuffers(surface_id);
++        fb_memo.epoch = ~0ull;
++        ++cache_epoch; // the rasterizer's binding memos hold the old image views
++    }
++}
++
+ template <class T>
+ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo& info,
+                                                 u32 max_level) {
+@@ -937,6 +956,11 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+                         boost::icl::length(depth_vp_interval));
+     }
+ 
++    if (shadow_rendering && color_id) {
++        // Shadow maps are written through the colour surface's storage view.
++        EnsureStorage(color_id);
++    }
++
+     const FramebufferParams fb_params = {
+         .color_id = color_id,
+         .depth_id = depth_id,
+@@ -1211,7 +1235,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+ 
+         // Try to find surface in cache with different format
+         // that can can be reinterpreted to the requested format.
+-        if (ValidateByReinterpretation(surface, params, interval)) {
++        if (ValidateByReinterpretation(surface_id, surface, params, interval)) {
+             notify_validated(interval);
+             continue;
+         }
+@@ -1461,7 +1485,8 @@ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval i
+ }
+ 
+ template <class T>
+-bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfaceParams params,
++bool RasterizerCache<T>::ValidateByReinterpretation(SurfaceId surface_id, Surface& surface,
++                                                    SurfaceParams params,
+                                                     const SurfaceInterval& interval) {
+     SurfaceId reinterpret_id =
+         FindMatch<MatchFlags::Reinterpret>(params, ScaleMatch::Ignore, interval);
+@@ -1487,7 +1512,12 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
+             .dst_offset = {dst_rect.left, dst_rect.bottom},
+             .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
+         };
+-        return runtime.Reinterpret(src_surface, surface, reinterpret);
++        if (src_surface.pixel_format == PixelFormat::D24S8) {
++            // The depth to colour conversion writes the colour surface as a storage image.
++            EnsureStorage(surface_id);
++        }
++        return runtime.Reinterpret(slot_surfaces[reinterpret_id], slot_surfaces[surface_id],
++                                   reinterpret);
+     }
+ 
+     bool has_invalid = false;
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index b540242..5921483 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -143,6 +143,13 @@ public:
+ 
+     /// Get a surface based on the texture configuration
+     Surface& GetTextureSurface(const Pica::TexturingRegs::FullTextureConfig& config);
++
++    /// GammaOS: as GetTextureSurface, for a texture read through its storage view (shadow maps).
++    Surface& GetStorageTextureSurface(const Pica::TexturingRegs::FullTextureConfig& config);
++
++    /// GammaOS: gives the surface the storage view it lacks (Surface::EnsureStorage) and drops
++    /// what referenced its old images.
++    void EnsureStorage(SurfaceId surface_id);
+     SurfaceId GetTextureSurface(const Pica::Texture::TextureInfo& info, u32 max_level = 0);
+ 
+     /// Get a texture cube based on the texture configuration
+@@ -229,7 +236,7 @@ private:
+     void DownloadFillSurface(Surface& surface, SurfaceInterval interval);
+ 
+     /// Attempt to find a reinterpretable surface in the cache and use it to copy for validation
+-    bool ValidateByReinterpretation(Surface& surface, SurfaceParams params,
++    bool ValidateByReinterpretation(SurfaceId surface_id, Surface& surface, SurfaceParams params,
+                                     const SurfaceInterval& interval);
+ 
+     /// Create a new surface
+diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.h b/src/video_core/renderer_opengl/gl_texture_runtime.h
+index 0b9e847..9443cc4 100644
+--- a/src/video_core/renderer_opengl/gl_texture_runtime.h
++++ b/src/video_core/renderer_opengl/gl_texture_runtime.h
+@@ -142,6 +142,11 @@ public:
+     GLuint CopyHandle() noexcept;
+ 
+     /// Uploads pixel data in staging to a rectangle region of the surface texture
++    /// GammaOS: Vulkan only (see the Vulkan Surface); OpenGL surfaces need nothing.
++    bool EnsureStorage() {
++        return false;
++    }
++
+     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
+ 
+     /// Uploads the custom material to the surface allocation.
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b18e7c1..6eeb725 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -179,6 +179,8 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+     update_queue.AddTexelBuffer(buffer_set, 5, *texture_rgba_view);
+ 
+     const auto texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
++    // The null surface stands in for shadow maps too, as a storage image.
++    res_cache.EnsureStorage(VideoCore::NULL_SURFACE_ID);
+     Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
+     Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
+ 
+@@ -1258,7 +1260,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+             switch (texture.config.type.Value()) {
+             case TextureType::Shadow2D: {
+                 memo_ok = false;
+-                Surface& surface = res_cache.GetTextureSurface(texture);
++                Surface& surface = res_cache.GetStorageTextureSurface(texture);
+                 Sampler& sampler = res_cache.GetSampler(texture.config);
+                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+                 update_queue.AddImageSampler(texture_set, texture_index, 0, surface.StorageView(),
+@@ -1342,7 +1344,7 @@ void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
+     } else if (shadow_reading) {
+         const u32 shadow_texture_unit = regs.lighting.config0.shadow_selector.Value();
+         const auto shadow_texture = regs.texturing.GetTextures()[shadow_texture_unit];
+-        Surface& shadow_surface = res_cache.GetTextureSurface(shadow_texture);
++        Surface& shadow_surface = res_cache.GetStorageTextureSurface(shadow_texture);
+         update_queue.AddStorageImage(utility_set, 0, shadow_surface.StorageView());
+     } else {
+         if (instance.IsNullDescriptorSupported()) {
+@@ -1370,6 +1372,7 @@ void RasterizerVulkan::BindShadowCube(const Pica::TexturingRegs::FullTextureConf
+         info.physical_address = regs.texturing.GetCubePhysicalAddress(face);
+ 
+         const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
++        res_cache.EnsureStorage(surface_id);
+         Surface& surface = res_cache.GetSurface(surface_id);
+         surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+         update_queue.AddImageSampler(texture_set, 0, binding, surface.StorageView(),
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index e2551d6..ee7cef9 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -335,6 +335,15 @@ u64 TextureRuntime::GetResourceFreeTick() {
+     return scheduler.GetMasterSemaphore()->KnownGpuTick();
+ }
+ 
++void TextureRuntime::Retire(Handle&& handle) {
++    // Destroyed once the GPU has finished every command recorded before the replacement (the
++    // current tick covers the commands not submitted yet). Checked at the next retirement:
++    // replacements are rare, so the few images waiting cost little.
++    const u64 done = scheduler.GetMasterSemaphore()->KnownGpuTick();
++    std::erase_if(retired, [done](const RetiredHandle& r) { return r.tick <= done; });
++    retired.push_back(RetiredHandle{scheduler.CurrentTick(), std::move(handle)});
++}
++
+ void TextureRuntime::Finish() {
+     scheduler.Flush();
+ }
+@@ -817,6 +826,19 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
+         is_mutable = true;
+     }
+ 
++    // GammaOS: see EnsureStorage. persist.gammaos.azahar_nano.rt_compress=0 creates every RGBA8
++    // surface with the R32 view format and storage usage up front, as upstream does.
++    static const bool defer_storage = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.rt_compress", v);
++        return v[0] != '0';
++    }();
++    if (is_mutable && defer_storage && False(flags & VideoCore::SurfaceFlagBits::ShadowSource) &&
++        !runtime.NeedsStorageAt(addr)) {
++        is_mutable = false;
++        storage_capable = false;
++    }
++
+     const vk::Format format = traits.native;
+ 
+     ASSERT_MSG(format != vk::Format::eUndefined && levels >= 1,
+@@ -839,7 +861,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
+     if (is_color) {
+         usage |= vk::ImageUsageFlagBits::eColorAttachment;
+     }
+-    if (traits.native == vk::Format::eR8G8B8A8Unorm && traits.storage_support) {
++    if (traits.native == vk::Format::eR8G8B8A8Unorm && traits.storage_support && storage_capable) {
+         // Add Storage-usage support when available in case it is found out later that this is a
+         // shadow-source texture that will get used in the utility descriptor-set
+         usage |= vk::ImageUsageFlagBits::eStorage;
+@@ -1406,6 +1428,115 @@ vk::ImageView Surface::CopyImageView() noexcept {
+     return copy_handle.image_views[ViewType::Sample];
+ }
+ 
++bool Surface::EnsureStorage() {
++    if (storage_capable) {
++        return false;
++    }
++    storage_capable = true;
++    runtime.NoteStorageAt(addr);
++    if (!handles[Type::Base]) {
++        return false;
++    }
++    vk::ImageCreateFlags create_flags = vk::ImageCreateFlagBits::eMutableFormat;
++    if (texture_type == VideoCore::TextureType::CubeMap) {
++        create_flags |= vk::ImageCreateFlagBits::eCubeCompatible;
++    }
++    auto usage = traits.usage;
++    if ((traits.aspect & vk::ImageAspectFlagBits::eColor) != vk::ImageAspectFlags{}) {
++        usage |= vk::ImageUsageFlagBits::eColorAttachment;
++    }
++    if (traits.storage_support) {
++        usage |= vk::ImageUsageFlagBits::eStorage;
++    }
++    const bool need_format_list = instance.IsImageFormatListSupported();
++
++    runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
++    for (const Type type : {Type::Base, Type::Scaled}) {
++        Handle& old = handles[type];
++        if (!old) {
++            continue;
++        }
++        Handle fresh(instance);
++        fresh.Create(old.width, old.height, old.levels, texture_type, traits.native,
++                     vk::SampleCountFlagBits::e1, usage, create_flags, traits.aspect,
++                     need_format_list, DebugName(type == Type::Scaled));
++        scheduler.Record([src = old.image, dst = fresh.image, width = old.width,
++                          height = old.height, levels = old.levels, layers = old.layers,
++                          aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
++            const auto range = vk::ImageSubresourceRange{
++                .aspectMask = aspect,
++                .baseMipLevel = 0,
++                .levelCount = VK_REMAINING_MIP_LEVELS,
++                .baseArrayLayer = 0,
++                .layerCount = VK_REMAINING_ARRAY_LAYERS,
++            };
++            const std::array pre = {
++                vk::ImageMemoryBarrier{
++                    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
++                    .dstAccessMask = vk::AccessFlagBits::eTransferRead,
++                    .oldLayout = vk::ImageLayout::eGeneral,
++                    .newLayout = vk::ImageLayout::eGeneral,
++                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                    .image = src,
++                    .subresourceRange = range,
++                },
++                vk::ImageMemoryBarrier{
++                    .srcAccessMask = vk::AccessFlagBits::eNone,
++                    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++                    .oldLayout = vk::ImageLayout::eUndefined,
++                    .newLayout = vk::ImageLayout::eGeneral,
++                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                    .image = dst,
++                    .subresourceRange = range,
++                },
++            };
++            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++                                   vk::PipelineStageFlagBits::eTransfer,
++                                   vk::DependencyFlagBits::eByRegion, {}, {}, pre);
++            std::array<vk::ImageCopy, 16> regions;
++            const u32 count = std::min<u32>(levels, static_cast<u32>(regions.size()));
++            for (u32 level = 0; level < count; level++) {
++                const vk::ImageSubresourceLayers layers_info = {
++                    .aspectMask = aspect,
++                    .mipLevel = level,
++                    .baseArrayLayer = 0,
++                    .layerCount = layers,
++                };
++                regions[level] = vk::ImageCopy{
++                    .srcSubresource = layers_info,
++                    .srcOffset = {0, 0, 0},
++                    .dstSubresource = layers_info,
++                    .dstOffset = {0, 0, 0},
++                    .extent = {std::max(width >> level, 1u), std::max(height >> level, 1u), 1},
++                };
++            }
++            cmdbuf.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral,
++                             count, regions.data());
++            const vk::ImageMemoryBarrier post = {
++                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++                .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = dst,
++                .subresourceRange = range,
++            };
++            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++                                   vk::PipelineStageFlagBits::eAllCommands,
++                                   vk::DependencyFlagBits::eByRegion, {}, {}, post);
++        });
++        runtime.Retire(std::move(old));
++        handles[type] = std::move(fresh);
++    }
++    LOG_INFO(Render_Vulkan, "surface {:08X} {}x{} recreated with storage usage", addr, width,
++             height);
++    return true;
++}
++
+ vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
+     auto& handle = handles[type == Type::Current ? current : type];
+     if (auto image_view = handle.image_views[view_type]) {
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index dded74a..6f3ddd0 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -149,6 +149,20 @@ public:
+     /// Submits and waits for current GPU work.
+     void Finish();
+ 
++    /// GammaOS: keeps an image a surface replaced alive until the GPU is done with it.
++    void Retire(Handle&& handle);
++
++    /// GammaOS: surfaces at this address needed storage usage before (see Surface::EnsureStorage);
++    /// the next ones created there get it up front instead of being recreated.
++    bool NeedsStorageAt(PAddr addr) const {
++        return storage_addrs.contains(addr);
++    }
++    void NoteStorageAt(PAddr addr) {
++        if (storage_addrs.size() < 4096) {
++            storage_addrs.insert(addr);
++        }
++    }
++
+     /// Maps an internal staging buffer of the provided size for pixel uploads/downloads
+     VideoCore::StagingData FindStaging(u32 size, bool upload);
+ 
+@@ -184,6 +198,12 @@ private:
+     const Instance& instance;
+     Scheduler& scheduler;
+     RenderManager& renderpass_cache;
++    struct RetiredHandle {
++        u64 tick;
++        Handle handle;
++    };
++    std::vector<RetiredHandle> retired; ///< GammaOS: see Retire
++    std::unordered_set<PAddr> storage_addrs; ///< GammaOS: see NeedsStorageAt
+     BlitHelper blit_helper;
+     StreamBuffer upload_buffer;
+     StreamBuffer download_buffer;
+@@ -261,6 +281,13 @@ public:
+         return ImageView(ViewType::Storage);
+     }
+ 
++    /// GammaOS: RGBA8 surfaces are created without the R32 view format and storage usage, as
++    /// either one keeps the Adreno 6xx driver from compressing the image (UBWC). Recreates the
++    /// images with both, keeping their content, the first time a shadow map or a depth to
++    /// colour conversion needs them. Returns true when the images (and so the image views a
++    /// cached framebuffer or descriptor holds) were replaced.
++    bool EnsureStorage();
++
+     /// Uploads pixel data in staging to a rectangle region of the surface texture
+     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
+ 
+@@ -303,6 +330,7 @@ public:
+     vk::UniqueImageView storage_view;
+     bool is_framebuffer{};
+     bool is_storage{};
++    bool storage_capable{true}; ///< GammaOS: see EnsureStorage
+ };
+ 
+ class Framebuffer : public VideoCore::FramebufferParams {

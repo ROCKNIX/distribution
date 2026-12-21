@@ -2,7 +2,7 @@
 # Copyright (C) 2026-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="azahar-lr"
-PKG_VERSION="fd4c9abd98345dbefff9cef07aadaf61ee1f683d" # tag 2127.0.1
+PKG_VERSION="5f885223e336d9059835cc37255a3999f7dcb042" # tag 2127.1.1
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="https://github.com/azahar-emu/azahar"
 PKG_URL="${PKG_SITE}.git"

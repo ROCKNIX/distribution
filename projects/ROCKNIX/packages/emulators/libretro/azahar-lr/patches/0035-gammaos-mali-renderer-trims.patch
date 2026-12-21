@@ -1,0 +1,321 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: renderer trims for the Mali devices
+
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index ca1234f..72c8692 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -1423,6 +1423,7 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+ 
+ template <class T>
+ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
++    ++guest_writes;
+     ++cache_epoch;
+     MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
+ 
+@@ -1454,6 +1455,7 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
+ 
+ template <class T>
+ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval interval) {
++    ++guest_writes;
+     const u32 flush_start = boost::icl::first(interval);
+     const u32 flush_end = boost::icl::last_next(interval);
+     ASSERT(flush_start >= surface.addr && flush_end <= surface.end);
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 5921483..27a082c 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -96,6 +96,11 @@ public:
+     /// Notify the cache that a new frame has been queued
+     void TickFrame();
+ 
++    /// GammaOS: counts the downloads that wrote guest memory (surface flushes and fills), so a
++    /// caller can tell that guest memory did not change in between.
++    u64 GuestWrites() const noexcept {
++        return guest_writes;
++    }
+ 
+     /// GammaOS: changes whenever a lookup could return something different (surfaces validated,
+     /// uploaded, invalidated, registered, unregistered...). Callers memoize lookups on it.
+@@ -314,6 +319,7 @@ private:
+     std::array<InvalidateMemo, 4> invalidate_memo{};
+     u32 invalidate_memo_next = 0;
+     u64 cache_epoch = 0;
++    u64 guest_writes = 0;
+     Settings::TextureFilter filter;
+     bool dump_textures;
+     bool use_custom_textures;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6eeb725..2366ef4 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -60,6 +60,16 @@ struct DrawParams {
+     bool is_indexed;
+ };
+ 
++// GammaOS: the vertex and index stream in CPU cached memory on Mali. A Bifrost driver finds the
++// vertex range of every indexed draw by reading its indices on the CPU, and from the default
++// write-combined memory every load goes to DRAM (the scan was 38 percent of the VulkanWorker
++// with malisx2 on the RG DS). The commits flush the written lines instead.
++// persist.gammaos.azahar_nano.stream_cached: 1 on, 0 off, unset on for Mali only.
++[[nodiscard]] BufferType StreamBufferType() {
++    static const bool cached = Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.stream_cached");
++    return cached ? BufferType::StreamCached : BufferType::Stream;
++}
++
+ [[nodiscard]] u64 TextureBufferSize(const Instance& instance) {
+     // Use the smallest texel size from the texel views
+     // which corresponds to eR32G32Sfloat
+@@ -116,7 +126,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+       pipeline_cache{instance, scheduler, renderpass_cache, update_queue},
+       runtime{instance, scheduler, renderpass_cache, update_queue, image_count},
+       res_cache{memory, custom_tex_manager, runtime, regs, renderer},
+-      stream_buffer{instance, scheduler, BUFFER_USAGE, STREAM_BUFFER_SIZE},
++      stream_buffer{instance, scheduler, BUFFER_USAGE, STREAM_BUFFER_SIZE, StreamBufferType()},
+       uniform_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformBuffer,
+                      UNIFORM_BUFFER_SIZE},
+       texture_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
+@@ -167,7 +177,11 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+         .range = VK_WHOLE_SIZE,
+     });
+ 
+-    scheduler.RegisterOnSubmit([&renderpass_cache] { renderpass_cache.EndRendering(); });
++    scheduler.RegisterOnSubmit([this, &renderpass_cache] {
++        renderpass_cache.EndRendering();
++        // GammaOS: the cached stream's writes reach memory before the GPU can read them.
++        stream_buffer.FlushPending();
++    });
+ 
+     // Prepare the static buffer descriptor set.
+     const auto buffer_set = pipeline_cache.Acquire(DescriptorHeapType::Buffer);
+@@ -453,6 +467,36 @@ bool RasterizerVulkan::SetupVertexArray() {
+             cache_key = (static_cast<u64>(data_addr) << 32) ^ (static_cast<u64>(data_size) << 8) ^
+                         aligned_stride;
+             const auto it = vertex_cache.find(cache_key);
++            // GammaOS hash memo: a range hashed earlier in the same command list, with no
++            // rasterizer download writing guest memory since, still has that hash (no guest code
++            // runs during a command list). 3D Land hashes a third of its vertex bytes twice.
++            // persist.gammaos.azahar_nano.vtx_memo=0 hashes every time; default Mali only, and
++            // off with the asynchronous GPU worker (the guest runs during its command lists).
++            static const bool async_worker = [] {
++                char v[PROP_VALUE_MAX] = {};
++                GammaGameProp::Get("async_gpu", v);
++                return v[0] >= '1' && v[0] <= '3';
++            }();
++            static const bool vtx_memo =
++                Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.vtx_memo");
++            // With the worker the guest runs during a list, so the memo only holds for bytes
++            // that came from the submit-time snapshot (mode 3), which cannot change.
++            const bool memo_ok = vtx_memo && (!async_worker || src_raw != src_span_raw);
++            const u64 list_serial = pica.CmdListSerial();
++            const u64 guest_writes = res_cache.GuestWrites();
++            if (memo_ok && it != vertex_cache.end() && it->second.cmd_list == list_serial &&
++                it->second.guest_writes == guest_writes && it->second.addr == data_addr &&
++                it->second.size == data_size && it->second.stride == aligned_stride) {
++                data_hash = it->second.hash;
++            } else {
++                data_hash = Common::ComputeHash64(src_ptr, data_size);
++            }
++            if (it != vertex_cache.end() && it->second.hash == data_hash &&
++                it->second.addr == data_addr && it->second.size == data_size &&
++                it->second.stride == aligned_stride) {
++                it->second.cmd_list = list_serial;
++                it->second.guest_writes = guest_writes;
++            }
+             if (it != vertex_cache.end() && it->second.hash == data_hash) {
+                 // Debug: persist.gammaos.azahar_nano.vtx_cache_verify=1 compares the reused
+                 // copy with the game's data byte for byte and counts any difference.
+@@ -536,6 +580,13 @@ bool RasterizerVulkan::SetupVertexArray() {
+ 
+         // Keep track of the binding offsets so we can bind the vertex buffer later
+         binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
++        if (cache_key != 0) {
++            vertex_cache[cache_key] = CachedVertices{
++                data_hash,           static_cast<u32>(array_offset + buffer_offset),
++                data_addr,           data_size,
++                aligned_stride,      pica.CmdListSerial(),
++                res_cache.GuestWrites()};
++        }
+         buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+     }
+ 
+@@ -1019,7 +1070,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     }
+     const bool has_stencil = regs.framebuffer.HasStencil();
+ 
+-    const bool write_color_fb = shadow_rendering || pipeline_info.GetFinalColorWriteMask(instance);
++    // A colour write mask of 0 that comes from the logic op NoOp emulation (drivers without
++    // logicOp, malisx2 on the Mali-G52) keeps the colour attachment bound: the pipeline writes
++    // nothing to it, and the draw stays in the open pass instead of forcing a switch to the
++    // depth-only framebuffer and back (3D Land: 7 pass breaks per frame against 3). Drivers
++    // with logicOp return the raw mask here, so nothing changes for them.
++    const bool write_color_fb = shadow_rendering || pipeline_info.GetFinalColorWriteMask(instance) ||
++                                pipeline_info.state.blending.color_write_mask != 0;
+     const bool write_depth_fb = pipeline_info.IsDepthWriteEnabled();
+     const bool using_color_fb =
+         regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress() != 0 && write_color_fb;
+@@ -1528,11 +1585,23 @@ void RasterizerVulkan::SyncAndUploadLUTsLF() {
+         u32 index = std::countr_zero(pica.lighting.lut_dirty);
+         pica.lighting.lut_dirty &= ~(1 << index);
+ 
+-        Common::Vec2f* new_data = reinterpret_cast<Common::Vec2f*>(buffer + bytes_used);
++        // GammaOS: build the table in ordinary memory and copy it into the stream buffer once:
++        // the light skip scan below reads the table back, and the stream buffer can be
++        // uncached write-combined memory where every read is a trip to RAM.
++        // persist.gammaos.azahar_nano.lut_stage=0 writes and scans in place; default Mali only.
++        static const bool stage_lut =
++            Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.lut_stage");
++        std::array<Common::Vec2f, 256> staged;
++        Common::Vec2f* const mapped = reinterpret_cast<Common::Vec2f*>(buffer + bytes_used);
++        Common::Vec2f* const new_data = stage_lut ? staged.data() : mapped;
+         const auto& source_lut = pica.lighting.luts[index];
++        static_assert(std::tuple_size_v<std::decay_t<decltype(source_lut)>> == staged.size());
+         for (u32 i = 0; i < source_lut.size(); i++) {
+             new_data[i] = {source_lut[i].ToFloat(), source_lut[i].DiffToFloat()};
+         }
++        if (stage_lut) {
++            std::memcpy(mapped, staged.data(), sizeof(staged));
++        }
+         // GammaOS light skip: the zero head and tail of a distance attenuation table.
+         if (index >= 16 && index < 24) {
+             const auto zero = [&](u32 i) { return new_data[i].x == 0.f && new_data[i].y == 0.f; };
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 5787b2b..80ec575 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -184,6 +184,13 @@ private:
+     struct CachedVertices {
+         u64 hash;
+         u32 offset;
++        /// GammaOS hash memo: the exact range, and the command list and rasterizer download
++        /// count at which `hash` was last known to describe the guest data.
++        PAddr addr = 0;
++        u32 size = 0;
++        u32 stride = 0;
++        u64 cmd_list = ~0ull;
++        u64 guest_writes = ~0ull;
+     };
+     std::unordered_map<u64, CachedVertices> vertex_cache;
+     u64 vertex_cache_lap = ~0ull;
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+index 7467df2..dd8c7d5 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+@@ -30,6 +30,8 @@ std::string_view BufferTypeName(BufferType type) {
+         return "Download";
+     case BufferType::Stream:
+         return "Stream";
++    case BufferType::StreamCached:
++        return "StreamCached";
+     default:
+         return "Invalid";
+     }
+@@ -45,6 +47,9 @@ vk::MemoryPropertyFlags MakePropertyFlags(BufferType type) {
+     case BufferType::Stream:
+         return vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
+                vk::MemoryPropertyFlagBits::eHostCoherent;
++    case BufferType::StreamCached:
++        return vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
++               vk::MemoryPropertyFlagBits::eHostCached;
+     default:
+         UNREACHABLE_MSG("Unknown buffer type {}", type);
+         return vk::MemoryPropertyFlagBits::eHostVisible;
+@@ -112,7 +117,7 @@ StreamBuffer::~StreamBuffer() {
+ }
+ 
+ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
+-    if (!is_coherent && type == BufferType::Stream) {
++    if (!is_coherent && (type == BufferType::Stream || type == BufferType::StreamCached)) {
+         size = Common::AlignUp(size, instance.NonCoherentAtomSize());
+     }
+ 
+@@ -125,6 +130,8 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
+ 
+     bool invalidate{false};
+     if (offset + size > stream_buffer_size) {
++        // GammaOS: the pending clean range only grows forward; clean it before starting over.
++        FlushPending();
+         // The buffer would overflow, save the amount of used watches and reset the state.
+         invalidate = true;
+         ++lap;
+@@ -168,7 +175,7 @@ void StreamBuffer::Reserve(u32 size) {
+ }
+ 
+ void StreamBuffer::Commit(u32 size) {
+-    if (!is_coherent && type == BufferType::Stream) {
++    if (!is_coherent && (type == BufferType::Stream || type == BufferType::StreamCached)) {
+         size = Common::AlignUp(size, instance.NonCoherentAtomSize());
+     }
+ 
+@@ -183,6 +190,12 @@ void StreamBuffer::Commit(u32 size) {
+ 
+     if (!is_coherent && type == BufferType::Download) {
+         device.invalidateMappedMemoryRanges(range);
++    } else if (!is_coherent && type == BufferType::StreamCached) {
++        // GammaOS: cleaned in one go before the next submit (FlushPending).
++        if (dirty_end == dirty_begin) {
++            dirty_begin = offset;
++        }
++        dirty_end = offset + size;
+     } else if (!is_coherent) {
+         device.flushMappedMemoryRanges(range);
+     }
+@@ -198,6 +211,21 @@ void StreamBuffer::Commit(u32 size) {
+     watch.tick = scheduler.CurrentTick();
+ }
+ 
++void StreamBuffer::FlushPending() {
++    if (dirty_end == dirty_begin) {
++        return;
++    }
++    // Commits are contiguous within a lap (Map only moves forward until it wraps, and a wrap
++    // flushes first), so one range covers them.
++    const vk::MappedMemoryRange range = {
++        .memory = memory,
++        .offset = dirty_begin,
++        .size = dirty_end - dirty_begin,
++    };
++    dirty_begin = dirty_end = 0;
++    device.flushMappedMemoryRanges(range);
++}
++
+ void StreamBuffer::CreateBuffers(u64 preferred_size) {
+     const vk::Device device = instance.GetDevice();
+     const auto memory_properties = instance.GetPhysicalDevice().getMemoryProperties();
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.h b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+index 601024a..6183055 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.h
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+@@ -16,6 +16,11 @@ enum class BufferType : u32 {
+     Upload = 0,
+     Download = 1,
+     Stream = 2,
++    /// GammaOS: a stream buffer in CPU cached memory (flushed at every commit when the type is
++    /// not host coherent). For data the driver reads back on the CPU, like index buffers whose
++    /// vertex range a Bifrost driver has to find: a read from write-combined memory goes to
++    /// DRAM for every load.
++    StreamCached = 3,
+ };
+ 
+ class Instance;
+@@ -65,6 +70,11 @@ public:
+     /// Ensures that "size" bytes of memory are available to the GPU, potentially recording a copy.
+     void Commit(u32 size);
+ 
++    /// GammaOS: a StreamCached buffer in non-coherent memory cleans the CPU cache for its
++    /// commits here, once, instead of at every commit (each clean ends in a barrier that waits
++    /// for the write-backs). Called before every queue submit and before the ring wraps.
++    void FlushPending();
++
+     vk::Buffer Handle() const noexcept {
+         return buffer;
+     }
+@@ -107,6 +117,8 @@ private:
+     std::size_t wait_cursor{};           ///< Last watch being waited for completion.
+     u64 wait_bound{};                    ///< Highest offset being watched for completion.
+     u64 lap = 0;
++    u64 dirty_begin = 0; ///< GammaOS: committed range of a StreamCached buffer not cleaned yet.
++    u64 dirty_end = 0;
+ };
+ 
+ } // namespace Vulkan

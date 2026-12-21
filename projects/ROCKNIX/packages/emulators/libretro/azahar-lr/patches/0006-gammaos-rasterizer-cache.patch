@@ -1,0 +1,417 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: rasterizer cache: surface recycling, cheaper invalidation, tiled byte copies
+
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 2e25674..8097ff7 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -5,6 +5,8 @@
+ #pragma once
+ 
+ #include <type_traits>
++#include <sys/system_properties.h>
++#include <fmt/ranges.h>
+ #include <boost/container/small_vector.hpp>
+ #include <boost/range/iterator_range.hpp>
+ #include "common/alignment.h"
+@@ -195,6 +197,24 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
+     }
+ }
+ 
++// GammaOS debug: counts texture copies the GPU path rejects, by reason, and logs them every
++// 256 rejections with the last config.
++inline bool GammaTexCopyFail(int reason, const Pica::DisplayTransferConfig& config) {
++    static std::array<u32, 16> counts{};
++    static u32 total = 0;
++    counts[reason & 15]++;
++    if ((++total & 255) == 0) {
++        LOG_INFO(HW_GPU,
++                 "texcopy fallback: total {} by reason {} | last reason {} in {:08X} out {:08X} size {} "
++                 "in w {} gap {} out w {} gap {}",
++                 total, fmt::join(counts, ","), reason, config.GetPhysicalInputAddress(),
++                 config.GetPhysicalOutputAddress(), u32{config.texture_copy.size},
++                 config.texture_copy.input_width.Value(), config.texture_copy.input_gap.Value(),
++                 config.texture_copy.output_width.Value(), config.texture_copy.output_gap.Value());
++    }
++    return false;
++}
++
+ template <class T>
+ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
+     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
+@@ -203,33 +223,33 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+     // Texture copy size is aligned to 16 byte units
+     const u32 copy_size = Common::AlignDown(config.texture_copy.size, 16);
+     if (copy_size == 0) {
+-        return false;
++        return GammaTexCopyFail(1, config);
+     }
+ 
+     u32 input_gap = config.texture_copy.input_gap * 16;
+     u32 input_width = config.texture_copy.input_width * 16;
+     if (input_width == 0 && input_gap != 0) {
+-        return false;
++        return GammaTexCopyFail(2, config);
+     }
+     if (input_gap == 0 || input_width >= copy_size) {
+         input_width = copy_size;
+         input_gap = 0;
+     }
+     if (copy_size % input_width != 0) {
+-        return false;
++        return GammaTexCopyFail(3, config);
+     }
+ 
+     u32 output_gap = config.texture_copy.output_gap * 16;
+     u32 output_width = config.texture_copy.output_width * 16;
+     if (output_width == 0 && output_gap != 0) {
+-        return false;
++        return GammaTexCopyFail(4, config);
+     }
+     if (output_gap == 0 || output_width >= copy_size) {
+         output_width = copy_size;
+         output_gap = 0;
+     }
+     if (copy_size % output_width != 0) {
+-        return false;
++        return GammaTexCopyFail(5, config);
+     }
+ 
+     SurfaceParams src_params;
+@@ -241,8 +261,12 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+     src_params.end = src_params.addr + src_params.size;
+ 
+     const auto [src_surface_id, src_rect] = GetTexCopySurface(src_params);
++    if (!src_surface_id && input_gap == 0 && output_gap == 0 &&
++        AccelerateTiledByteCopy(src_params.addr, config.GetPhysicalOutputAddress(), copy_size)) {
++        return true;
++    }
+     if (!src_surface_id) {
+-        return false;
++        return GammaTexCopyFail(6, config);
+     }
+ 
+     const SurfaceParams src_info = slot_surfaces[src_surface_id];
+@@ -250,7 +274,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+         (output_width != src_info.BytesInPixels(src_rect.GetWidth() / src_info.res_scale) *
+                              (src_info.is_tiled ? 8 : 1) ||
+          output_gap % src_info.BytesInPixels(src_info.is_tiled ? 64 : 1) != 0)) {
+-        return false;
++        return GammaTexCopyFail(7, config);
+     }
+ 
+     SurfaceParams dst_params = src_info;
+@@ -267,7 +291,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+     const auto [dst_surface_id, dst_rect] =
+         GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, load_gap);
+     if (!dst_surface_id) {
+-        return false;
++        return GammaTexCopyFail(8, config);
+     }
+ 
+     Surface& src_surface = slot_surfaces[src_surface_id];
+@@ -275,7 +299,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+ 
+     if (dst_surface.type == SurfaceType::Texture ||
+         !CheckFormatsBlittable(src_surface.pixel_format, dst_surface.pixel_format)) {
+-        return false;
++        return GammaTexCopyFail(9, config);
+     }
+ 
+     if (src_rect.GetWidth() != dst_rect.GetWidth()) {
+@@ -283,7 +307,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+             HW_GPU,
+             "Surface source and destination width mismatch, skipping... src_width={}, dst_width={}",
+             src_rect.GetWidth(), dst_rect.GetHeight());
+-        return false;
++        return GammaTexCopyFail(10, config);
+     }
+ 
+     const TextureCopy texture_copy = {
+@@ -299,6 +323,90 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+     return true;
+ }
+ 
++// A gapless texture copy is a plain byte copy. When its source is the memory of a tiled surface
++// that the GPU has modified, the copy normally falls back to the CPU, which downloads the
++// surface and waits for the GPU (Mario Kart 7 does this every frame). If the copy starts on a
++// tile boundary and covers whole tile rows, the bytes it moves are whole 8x8 tiles in order, so
++// the destination is the same tiled image shifted by a whole number of tiles: at most two
++// rectangle copies on the GPU produce exactly the bytes the CPU copy would.
++template <class T>
++bool RasterizerCache<T>::AccelerateTiledByteCopy(PAddr src_addr, PAddr dst_addr, u32 size) {
++    const SurfaceInterval src_interval(src_addr, src_addr + size);
++    const auto dirty = dirty_regions.find(src_interval);
++    if (dirty == dirty_regions.end() || !dirty->second) {
++        return false; // nothing GPU-modified: the CPU copy needs no download
++    }
++    const SurfaceId src_id = dirty->second;
++    Surface& src = slot_surfaces[src_id];
++    if (!src.is_tiled || src.levels != 1 || src.stride != src.width ||
++        src.type == SurfaceType::Fill || src.type == SurfaceType::Invalid ||
++        src.addr > src_addr || src.end < src_addr + size) {
++        return false;
++    }
++    const u32 tile_bytes = src.BytesInPixels(64);
++    const u32 tiles_per_row = src.width / 8;
++    const u32 row_bytes = tile_bytes * tiles_per_row;
++    const u32 offset = src_addr - src.addr;
++    if (tile_bytes == 0 || offset % tile_bytes != 0 || size % row_bytes != 0) {
++        return false;
++    }
++    const u32 rows = size / row_bytes;
++    const u32 r0 = offset / row_bytes;
++    const u32 c0 = (offset % row_bytes) / tile_bytes;
++    const u32 src_tile_rows = src.height / 8;
++    if (rows == 0 || r0 + rows + (c0 != 0 ? 1 : 0) > src_tile_rows) {
++        return false;
++    }
++
++    // Make the source rows involved current on the GPU.
++    const PAddr valid_begin = src.addr + r0 * row_bytes;
++    const u32 valid_size = (rows + (c0 != 0 ? 1 : 0)) * row_bytes;
++    ValidateSurface(src_id, valid_begin, valid_size);
++
++    SurfaceParams dst_params = src;
++    dst_params.addr = dst_addr;
++    dst_params.width = src.width;
++    dst_params.stride = src.width;
++    dst_params.height = rows * 8;
++    dst_params.levels = 1;
++    dst_params.res_scale = src.res_scale;
++    dst_params.UpdateParams();
++    const auto [dst_id, dst_rect] = GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, false);
++    if (!dst_id || dst_id == src_id) {
++        return false;
++    }
++    Surface& src_surface = slot_surfaces[src_id];
++    Surface& dst_surface = slot_surfaces[dst_id];
++    if (dst_surface.type == SurfaceType::Texture || dst_surface.res_scale != src_surface.res_scale ||
++        !CheckFormatsBlittable(src_surface.pixel_format, dst_surface.pixel_format) ||
++        dst_rect.GetWidth() != src_surface.width * src_surface.res_scale) {
++        return false;
++    }
++
++    const u32 scale = src_surface.res_scale;
++    const u32 src_h = src_surface.height; // unscaled
++    const u32 piece_h = rows * 8 * scale;
++    // Piece 1: source tile columns c0.. of tile rows r0..r0+rows, to destination columns 0..
++    // Piece 2: source columns 0..c0 of the next tile rows, to the destination's last columns.
++    const auto copy_piece = [&](u32 src_row, u32 src_col, u32 dst_col, u32 cols) {
++        const TextureCopy copy = {
++            .src_level = 0,
++            .dst_level = dst_surface.LevelOf(dst_params.addr),
++            .src_offset = {src_col * 8 * scale, (src_h - (src_row + rows) * 8) * scale},
++            .dst_offset = {dst_rect.left + dst_col * 8 * scale, dst_rect.bottom},
++            .extent = {cols * 8 * scale, piece_h},
++        };
++        runtime.CopyTextures(src_surface, dst_surface, copy);
++    };
++    copy_piece(r0, c0, 0, tiles_per_row - c0);
++    if (c0 != 0) {
++        copy_piece(r0 + 1, 0, tiles_per_row - c0, c0);
++    }
++
++    InvalidateRegion(dst_params.addr, dst_params.size, dst_id);
++    return true;
++}
++
+ template <class T>
+ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
+@@ -1028,6 +1136,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+         level = surface.LevelOf(addr);
+         level_interval = surface.LevelInterval(level);
+     }
++    ++cache_epoch;
+ 
+     auto notify_validated = [&](SurfaceInterval interval) {
+         slot_surfaces[surface_id].MarkValid(interval);
+@@ -1087,6 +1196,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+ 
+ template <class T>
+ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
++    ++cache_epoch;
+     MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
+ 
+     const SurfaceParams load_info = surface.FromInterval(interval);
+@@ -1252,6 +1362,7 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+ 
+ template <class T>
+ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
++    ++cache_epoch;
+     MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
+ 
+     const SurfaceParams flush_info = surface.FromInterval(interval);
+@@ -1372,6 +1483,7 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
+ 
+ template <class T>
+ void RasterizerCache<T>::ClearAll(bool flush) {
++    ++cache_epoch;
+     const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
+     // Force flush all surfaces from the cache
+     if (flush) {
+@@ -1401,6 +1513,12 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
+     }
+ 
+     const SurfaceInterval flush_interval(addr, addr + size);
++    // GammaOS: most calls (CPU and service memory access checks) touch memory with no dirty
++    // surface: leave before building the interval sets.
++    if (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end()) {
++        return;
++    }
++    ++cache_epoch;
+     SurfaceRegions flushed_intervals;
+ 
+     for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
+@@ -1438,7 +1556,9 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
+     }
+ 
+     // Reset dirty regions
+-    dirty_regions -= flushed_intervals;
++    if (!flushed_intervals.empty()) {
++        dirty_regions -= flushed_intervals;
++    }
+ }
+ 
+ template <class T>
+@@ -1451,6 +1571,19 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+     if (size == 0) [[unlikely]] {
+         return;
+     }
++    // GammaOS: every draw invalidates its render targets' drawn region again. When the region
++    // lies inside one this owner invalidated before, and nothing in the cache changed since
++    // (cache_epoch: validation, upload, download, flush, register, unregister, mirrors), the
++    // result is the same: the owner is valid there, every other surface is invalid there, the
++    // dirty region and the readable pages are set. Skip the repeat.
++    if (region_owner_id) {
++        for (const InvalidateMemo& m : invalidate_memo) {
++            if (m.owner == region_owner_id && m.epoch == cache_epoch && addr >= m.lo &&
++                addr + size <= m.hi) {
++                return;
++            }
++        }
++    }
+ 
+     const SurfaceInterval invalid_interval(addr, addr + size);
+ 
+@@ -1475,7 +1608,17 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+             return;
+         }
+         const auto interval = surface.GetInterval() & invalid_interval;
+-        surface.MarkInvalid(interval);
++        // Only a change in validity matters to the lookup memos: games invalidate the same
++        // aliasing surfaces again with every draw into a render target.
++        // persist.gammaos.azahar_nano.inv_skip=0 marks and counts every invalidation again.
++        static const bool inv_skip = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("persist.gammaos.azahar_nano.inv_skip", v);
++            return v[0] != '0';
++        }();
++        if (!inv_skip || !surface.IsRegionInvalid(interval)) {
++            surface.MarkInvalid(interval);
++        }
+         if (!surface.IsFullyInvalid()) {
+             return;
+         }
+@@ -1491,6 +1634,28 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+     for (const SurfaceId surface_id : remove_surfaces) {
+         UnregisterSurface(surface_id);
+     }
++
++    // Memos this invalidation overlaps are no longer what they recorded.
++    const PAddr end = addr + size;
++    for (InvalidateMemo& m : invalidate_memo) {
++        if (m.lo < end && addr < m.hi) {
++            m.epoch = ~0ull;
++        }
++    }
++    if (region_owner_id) {
++        InvalidateMemo* slot = &invalidate_memo[0];
++        for (InvalidateMemo& m : invalidate_memo) {
++            if (m.owner == region_owner_id || m.epoch != cache_epoch) {
++                slot = &m;
++                break;
++            }
++        }
++        if (slot->owner != region_owner_id && slot->epoch == cache_epoch) {
++            // All slots live: replace round robin.
++            slot = &invalidate_memo[invalidate_memo_next++ % invalidate_memo.size()];
++        }
++        *slot = InvalidateMemo{addr, end, region_owner_id, cache_epoch};
++    }
+ }
+ 
+ template <class T>
+@@ -1532,6 +1697,7 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
+ 
+ template <class T>
+ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
++    ++cache_epoch;
+     Surface& surface = slot_surfaces[surface_id];
+     ASSERT_MSG(False(surface.flags & SurfaceFlagBits::Registered),
+                "Trying to register an already registered surface");
+@@ -1544,6 +1710,7 @@ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
+ 
+ template <class T>
+ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
++    ++cache_epoch;
+     Surface& surface = slot_surfaces[surface_id];
+     ASSERT_MSG(True(surface.flags & SurfaceFlagBits::Registered),
+                "Trying to unregister an already unregistered surface");
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 5621495..bfdf568 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -13,6 +13,7 @@
+ #include <boost/icl/interval_map.hpp>
+ #include <tsl/robin_map.h>
+ 
++#include <sys/system_properties.h>
+ #include "video_core/rasterizer_cache/framebuffer_base.h"
+ #include "video_core/rasterizer_cache/sampler_params.h"
+ #include "video_core/rasterizer_cache/surface_params.h"
+@@ -87,6 +88,10 @@ public:
+     /// Perform hardware accelerated texture copy according to the provided configuration
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config);
+ 
++    /// GammaOS: GPU path for a gapless texture copy whose source lies in GPU-modified tiled
++    /// surface memory but does not start on a tile row (see the definition).
++    bool AccelerateTiledByteCopy(PAddr src_addr, PAddr dst_addr, u32 size);
++
+     /// Perform hardware accelerated display transfer according to the provided configuration
+     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config);
+ 
+@@ -241,6 +246,16 @@ private:
+     u32 resolution_scale_factor;
+     u8 sample_count;
+     FramebufferParams fb_params;
++    /// GammaOS: render target invalidations already done (see InvalidateRegion).
++    struct InvalidateMemo {
++        PAddr lo = 0;
++        PAddr hi = 0;
++        SurfaceId owner{};
++        u64 epoch = ~0ull;
++    };
++    std::array<InvalidateMemo, 4> invalidate_memo{};
++    u32 invalidate_memo_next = 0;
++    u64 cache_epoch = 0;
+     Settings::TextureFilter filter;
+     bool dump_textures;
+     bool use_custom_textures;
+diff --git a/src/video_core/rasterizer_cache/surface_base.h b/src/video_core/rasterizer_cache/surface_base.h
+index c73ec2c..2c69036 100644
+--- a/src/video_core/rasterizer_cache/surface_base.h
++++ b/src/video_core/rasterizer_cache/surface_base.h
+@@ -69,6 +69,11 @@ public:
+         modification_tick++;
+     }
+ 
++    /// GammaOS: true when every byte of `interval` is already invalid.
++    bool IsRegionInvalid(SurfaceInterval interval) const {
++        return boost::icl::contains(invalid_regions, interval);
++    }
++
+     void MarkInvalid(SurfaceInterval interval) {
+         invalid_regions.insert(interval);
+         modification_tick++;

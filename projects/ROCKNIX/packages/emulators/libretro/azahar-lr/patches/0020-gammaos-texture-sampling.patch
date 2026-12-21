@@ -1,0 +1,364 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: texture sampling modes
+
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 077a6bb..b2979e7 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -155,6 +155,17 @@ enum class TextureSampling : u32 {
+     GameControlled = 0,
+     NearestNeighbor = 1,
+     Linear = 2,
++    // GammaOS: linear filtering, but pixels of orthographic (2D) draws sample the nearest texel,
++    // so sprites and UI stay sharp while 3D surfaces stay smooth.
++    Nearest2DLinear3D = 3,
++    // GammaOS: as above, but 2D pixels use sharp bilinear (whole-pixel nearest scaling with a
++    // one output pixel blend at texel seams): as crisp, with even pixel widths.
++    SharpBilinear2DLinear3D = 4,
++    // GammaOS: sharp bilinear on every draw. Where a texture is minified (scale below one
++    // output pixel per texel) it reduces to plain linear, so distant 3D stays smooth.
++    SharpBilinearAll = 5,
++    // GammaOS: sharp bilinear for 2D, the nearest texel for 3D (blocky texels on models).
++    SharpBilinear2DNearest3D = 6,
+ };
+ 
+ enum class AspectRatio : u32 {
+diff --git a/src/video_core/rasterizer_accelerated.cpp b/src/video_core/rasterizer_accelerated.cpp
+index 87e3568..20c1ace 100644
+--- a/src/video_core/rasterizer_accelerated.cpp
++++ b/src/video_core/rasterizer_accelerated.cpp
+@@ -201,6 +201,18 @@ void RasterizerAccelerated::SyncDrawUniforms() {
+         fs_data_dirty = true;
+     }
+ 
++    // GammaOS: how 2D draws sample (read every draw, so the option applies live).
++    const auto sampling = Settings::values.texture_sampling.GetValue();
++    const float snap_2d = sampling == Settings::TextureSampling::Nearest2DLinear3D       ? 1.0f
++                          : sampling == Settings::TextureSampling::SharpBilinear2DLinear3D ? 2.0f
++                          : sampling == Settings::TextureSampling::SharpBilinearAll        ? 3.0f
++                          : sampling == Settings::TextureSampling::SharpBilinear2DNearest3D ? 4.0f
++                                                                                           : 0.0f;
++    if (fs_data.tex_lod_bias[3] != snap_2d) {
++        fs_data.tex_lod_bias[3] = snap_2d;
++        fs_data_dirty = true;
++    }
++
+     // Sync texture unit uniforms
+     if (dirty.CheckTexUnits()) {
+         const auto pica_textures = regs.texturing.GetTextures();
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 603b692..d6a1b3d 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -538,6 +538,10 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
+         case Settings::TextureSampling::NearestNeighbor:
+             return TextureFilter::Nearest;
+         case Settings::TextureSampling::Linear:
++        case Settings::TextureSampling::Nearest2DLinear3D:
++        case Settings::TextureSampling::SharpBilinear2DLinear3D:
++        case Settings::TextureSampling::SharpBilinearAll:
++        case Settings::TextureSampling::SharpBilinear2DNearest3D:
+             return TextureFilter::Linear;
+         default:
+             return filter;
+diff --git a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+index 0af7367..6a26590 100644
+--- a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+@@ -96,7 +96,7 @@ layout (binding = 2, std140) uniform fs_data {
+     LightSrc light_src[NUM_LIGHTS];
+     vec4 const_color[NUM_TEV_STAGES];
+     vec4 tev_combiner_buffer_color;
+-    vec3 tex_lod_bias;
++    vec4 tex_lod_bias;
+     vec4 tex_border_color[3];
+     vec4 blend_color;
+ };
+@@ -1370,6 +1370,9 @@ void FragmentModule::DefineBindingsGL() {
+ }
+ 
+ void FragmentModule::DefineHelpers() {
++    if (!config.framebuffer.tex_snap) {
++        out += "#define GAMMA_NO_TEX_SNAP\n";
++    }
+     out += R"(
+ vec3 quaternion_rotate(vec4 q, vec3 v) {
+     return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+@@ -1391,6 +1394,37 @@ vec4 byteround(vec4 x) {
+     return round(x * 255.0) * (1.0 / 255.0);
+ }
+ 
++// GammaOS: orthographic draws (clip w = 1, sprites and UI) sample the nearest texel
++// (tex_lod_bias.w = 1) or sharp bilinear (2: nearest up to the whole-pixel scale, a one
++// output pixel linear blend across texel seams); 3D draws keep the linear sampler unless
++// tex_lod_bias.w is 3 (sharp bilinear everywhere) or 4 (the nearest texel on 3D).
++vec2 snap2d(vec2 tc, ivec2 size) {
++#ifdef GAMMA_NO_TEX_SNAP
++    return tc;
++#endif
++    bool ortho = abs(gl_FragCoord.w - 1.0) < 1e-4;
++    if (tex_lod_bias.w > 2.5 || (tex_lod_bias.w > 0.5 && ortho)) {
++        vec2 s = vec2(size);
++        vec2 texel = tc * s;
++        // Sharp bilinear: modes 2 and 3, and mode 4 for 2D (mode 4 3D takes the nearest texel).
++        if (tex_lod_bias.w > 1.5 && (tex_lod_bias.w < 3.5 || ortho)) {
++            vec2 fw = fwidth(texel);
++            // Not enlarged (a texel covers about one output pixel or less, like a 1:1 composite
++            // of an offscreen render): sharp bilinear would only be linear there and blur it.
++            // 2D takes the nearest texel; minified 3D keeps the linear sampler.
++            if (max(fw.x, fw.y) > 0.75) {
++                return ortho ? (floor(texel) + 0.5) / s : tc;
++            }
++            vec2 scale = max(floor(1.0 / max(fw, vec2(1e-6))), vec2(1.0));
++            vec2 d = fract(texel) - 0.5;
++            vec2 range = 0.5 - 0.5 / scale;
++            return (floor(texel) + (d - clamp(d, -range, range)) * scale + 0.5) / s;
++        }
++        return (floor(texel) + 0.5) / s;
++    }
++    return tc;
++}
++
+ float getLod(vec2 coord) {
+     vec2 d = max(abs(dFdx(coord)), abs(dFdy(coord)));
+     return log2(max(d.x, d.y));
+@@ -1716,12 +1750,12 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
+     case 0:
+         switch (config.texture.texture0_type) {
+         case TexturingRegs::TextureConfig::Texture2D:
+-            out += "return textureLod(tex0, texcoord0, getLod(texcoord0 * "
++            out += "return textureLod(tex0, snap2d(texcoord0, textureSize(tex0, 0)), getLod(texcoord0 * "
+                    "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);";
+             break;
+         case TexturingRegs::TextureConfig::Projection2D:
+             // TODO (wwylele): find the exact LOD formula for projection texture
+-            out += "return textureProj(tex0, vec3(texcoord0, texcoord0_w));";
++            out += "return texture(tex0, snap2d(texcoord0 / texcoord0_w, textureSize(tex0, 0)));";
+             break;
+         case TexturingRegs::TextureConfig::TextureCube:
+             out += "return texture(tex0, vec3(texcoord0, texcoord0_w));";
+@@ -1741,15 +1775,15 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
+         }
+         break;
+     case 1:
+-        out += "return textureLod(tex1, texcoord1, getLod(texcoord1 * vec2(textureSize(tex1, "
++        out += "return textureLod(tex1, snap2d(texcoord1, textureSize(tex1, 0)), getLod(texcoord1 * vec2(textureSize(tex1, "
+                "0))) + tex_lod_bias[1]);";
+         break;
+     case 2:
+         if (config.texture.texture2_use_coord1) {
+-            out += "return textureLod(tex2, texcoord1, getLod(texcoord1 * "
++            out += "return textureLod(tex2, snap2d(texcoord1, textureSize(tex2, 0)), getLod(texcoord1 * "
+                    "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+         } else {
+-            out += "return textureLod(tex2, texcoord2, getLod(texcoord2 * "
++            out += "return textureLod(tex2, snap2d(texcoord2, textureSize(tex2, 0)), getLod(texcoord2 * "
+                    "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+         }
+         break;
+diff --git a/src/video_core/shader/generator/pica_fs_config.cpp b/src/video_core/shader/generator/pica_fs_config.cpp
+index 90b5413..1bed3c1 100644
+--- a/src/video_core/shader/generator/pica_fs_config.cpp
++++ b/src/video_core/shader/generator/pica_fs_config.cpp
+@@ -18,6 +18,10 @@ FramebufferConfig::FramebufferConfig(const Pica::RegsInternal& regs) {
+ 
+     alphablend_enable.Assign(output_merger.alphablend_enable);
+     requested_logic_op = output_merger.logic_op;
++    tex_snap.Assign(Settings::values.texture_sampling.GetValue() !=
++                            Settings::TextureSampling::GameControlled
++                        ? 1
++                        : 0);
+ 
+     logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+ 
+diff --git a/src/video_core/shader/generator/pica_fs_config.h b/src/video_core/shader/generator/pica_fs_config.h
+index 93cfd64..2fbdf4e 100644
+--- a/src/video_core/shader/generator/pica_fs_config.h
++++ b/src/video_core/shader/generator/pica_fs_config.h
+@@ -75,6 +75,9 @@ struct FramebufferConfig {
+         BitField<11, 1, u32> alphablend_enable;
+         BitField<12, 1, u32> vertex_depth;   // set by ApplyProfile
+         BitField<13, 1, u32> hw_scissor;     // set by ApplyProfile
++        // GammaOS: a texture sampling mode other than Game Controlled is selected, so the
++        // shader carries the sampling mode code (left out otherwise: it costs registers).
++        BitField<14, 1, u32> tex_snap;
+     };
+     BlendConfig requested_rgb_blend{};
+     BlendConfig requested_alpha_blend{};
+diff --git a/src/video_core/shader/generator/shader_uniforms.h b/src/video_core/shader/generator/shader_uniforms.h
+index 727d383..929a506 100644
+--- a/src/video_core/shader/generator/shader_uniforms.h
++++ b/src/video_core/shader/generator/shader_uniforms.h
+@@ -60,7 +60,12 @@ struct FSUniformData {
+     LightSrc light_src[8];
+     alignas(16) Common::Vec4f const_color[6]; // A vec4 color for each of the six tev stages
+     alignas(16) Common::Vec4f tev_combiner_buffer_color;
+-    alignas(16) Common::Vec3f tex_lod_bias;
++    // xyz: level of detail bias per texture unit. w (GammaOS, the vec3's padding): how
++    // orthographic draws sample: 0 as the sampler, 1 the nearest texel, 2 sharp bilinear
++    // (TextureSampling::Nearest2DLinear3D / SharpBilinear2DLinear3D); 3 sharp bilinear on
++    // every draw (SharpBilinearAll); 4 sharp bilinear for 2D and the nearest texel for 3D
++    // (SharpBilinear2DNearest3D).
++    alignas(16) Common::Vec4f tex_lod_bias;
+     alignas(16) Common::Vec4f tex_border_color[3];
+     alignas(16) Common::Vec4f blend_color;
+     // GammaOS: the FSConfig words for the fragment ubershader (uber_fs_shader_gen.h).
+diff --git a/src/video_core/shader/generator/spv_fs_shader_gen.cpp b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+index be54bbc..2b079bd 100644
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -1118,8 +1118,98 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
+     // This LOD formula is the same as the LOD lower limit defined in OpenGL.
+     // f(x, y) >= max{m_u, m_v, m_w}
+     // (See OpenGL 4.6 spec, 8.14.1 - Scale Factor and Level-of-Detail)
++    // GammaOS: the coordinate a 2D sample uses under the GammaOS texture sampling modes
++    // (tex_lod_bias.w): the nearest texel or sharp bilinear for orthographic draws (clip w = 1,
++    // sprites and UI) and, by mode, for 3D; otherwise texcoord_in unchanged.
++    // Emits "if (cond) value = then_fn(); else value = else_value;" as a structured selection
++    // (a draw-uniform condition skips the work for real) and returns the vec2 result.
++    const auto if_vec2 = [&](Id cond, auto&& then_fn, Id else_value) -> Id {
++        const Id pre_label{OpLabel()};
++        OpBranch(pre_label);
++        AddLabel(pre_label);
++        const Id then_label{OpLabel()};
++        const Id merge_label{OpLabel()};
++        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(cond, then_label, merge_label);
++        AddLabel(then_label);
++        const Id value{then_fn()};
++        const Id then_end_label{OpLabel()};
++        OpBranch(then_end_label);
++        AddLabel(then_end_label);
++        OpBranch(merge_label);
++        AddLabel(merge_label);
++        return OpPhi(vec_ids.Get(2), value, then_end_label, else_value, pre_label);
++    };
++    // GammaOS: the coordinate a 2D sample uses under the GammaOS texture sampling modes
++    // (tex_lod_bias.w): the nearest texel or sharp bilinear for orthographic draws (clip w = 1,
++    // sprites and UI) and, by mode, for 3D; otherwise texcoord_in unchanged. Everything sits
++    // behind branches so that Game Controlled and the other stock modes pay nothing (the size
++    // query and derivatives in every sample cost Kirby 8 ms per frame at 2x), and the sharp
++    // bilinear math only runs for the pixels that use it.
++    const bool tex_snap = config.framebuffer.tex_snap.Value() != 0;
++    const auto snap_coord = [&](Id sampled_image, Id texcoord_in) -> Id {
++        if (!tex_snap) {
++            // Game Controlled: no sampling mode code at all (its registers slowed Metroid's
++            // lit scene by about 4 ms a frame at 2x even with the branches not taken).
++            return texcoord_in;
++        }
++        const Id v2{vec_ids.Get(2)};
++        const auto splat = [&](float f) { return OpCompositeConstruct(v2, ConstF32(f), ConstF32(f)); };
++        const Id snap_flag{GetShaderDataMember(f32_id, ConstS32(27), ConstU32(3u))};
++        const Id mode_on{OpFOrdGreaterThan(bool_id, snap_flag, ConstF32(0.5f))};
++        return if_vec2(mode_on, [&]() -> Id {
++            const Id frag_w{OpLoad(f32_id, OpAccessChain(TypePointer(spv::StorageClass::Input, f32_id),
++                                                         gl_frag_coord_id, ConstU32(3u)))};
++            const Id ortho{OpFOrdLessThan(
++                bool_id, OpFAbs(f32_id, OpFSub(f32_id, frag_w, ConstF32(1.0f))), ConstF32(1e-4f))};
++            // Mode 3 (sharp bilinear everywhere) and mode 4 (nearest 3D) apply to 3D draws too.
++            const Id snap{OpLogicalOr(bool_id, OpFOrdGreaterThan(bool_id, snap_flag, ConstF32(2.5f)),
++                                      ortho)};
++            // Sharp bilinear for modes 2 and 3, and for mode 4 on 2D (mode 4 3D: nearest).
++            const Id sharp{OpLogicalAnd(
++                bool_id, OpFOrdGreaterThan(bool_id, snap_flag, ConstF32(1.5f)),
++                OpLogicalOr(bool_id, OpFOrdLessThan(bool_id, snap_flag, ConstF32(3.5f)), ortho))};
++            return if_vec2(snap, [&]() -> Id {
++                const Id snap_image{OpImage(image2d_id, sampled_image)};
++                const Id snap_size{OpConvertSToF(
++                    v2, OpImageQuerySizeLod(ivec_ids.Get(2), snap_image, ConstS32(0)))};
++                const Id texel{OpFMul(v2, texcoord_in, snap_size)};
++                const Id texel_floor{OpFloor(v2, texel)};
++                // Nearest: the texel centre.
++                const Id nearest{OpFDiv(v2, OpFAdd(v2, texel_floor, splat(0.5f)), snap_size)};
++                return if_vec2(sharp, [&]() -> Id {
++                    // Sharp bilinear: nearest up to the whole-pixel scale, a one output pixel
++                    // linear blend across the seam between texels.
++                    const Id fw{OpFwidth(v2, texel)};
++                    const Id scale{OpFMax(
++                        v2, OpFloor(v2, OpFDiv(v2, splat(1.0f), OpFMax(v2, fw, splat(1e-6f)))),
++                        splat(1.0f))};
++                    const Id d{OpFSub(v2, OpFract(v2, texel), splat(0.5f))};
++                    const Id range{OpFSub(v2, splat(0.5f), OpFDiv(v2, splat(0.5f), scale))};
++                    const Id f{OpFAdd(
++                        v2, OpFMul(v2, OpFSub(v2, d, OpFClamp(v2, d, OpFNegate(v2, range), range)), scale),
++                        splat(0.5f))};
++                    const Id sharp_blend{OpFDiv(v2, OpFAdd(v2, texel_floor, f), snap_size)};
++                    // Not enlarged (a texel covers about one output pixel or less, like a 1:1
++                    // composite of an offscreen render): sharp bilinear would only be linear there
++                    // and blur it. 2D takes the nearest texel; minified 3D keeps the sampler.
++                    const Id not_enlarged{OpFOrdGreaterThan(
++                        bool_id,
++                        OpFMax(f32_id, OpCompositeExtract(f32_id, fw, 0), OpCompositeExtract(f32_id, fw, 1)),
++                        ConstF32(0.75f))};
++                    const Id unscaled{OpSelect(v2, OpCompositeConstruct(bvec_ids.Get(2), ortho, ortho),
++                                               nearest, texcoord_in)};
++                    return OpSelect(v2, OpCompositeConstruct(bvec_ids.Get(2), not_enlarged, not_enlarged),
++                                    unscaled, sharp_blend);
++                }, nearest);
++            }, texcoord_in);
++        }, texcoord_in);
++    };
++
+     const auto sample_lod = [&](Id tex_id) {
+         const Id sampled_image{OpLoad(TypeSampledImage(image2d_id), tex_id)};
++        const Id texcoord_snapped{snap_coord(sampled_image, texcoord)};
++        const Id& texcoord = texcoord_snapped;
+         // GammaOS: the rasterizer sets the bias to 1e30 when the level of detail cannot change
+         // the sample (one mip level, same min and mag filter): sample level 0 directly and skip
+         // the size query, the derivatives and the log2.
+@@ -1159,8 +1249,15 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
+         const Id texcoord0_w{OpLoad(f32_id, texcoord0_w_id)};
+         const Id coord{OpCompositeConstruct(vec_ids.Get(3), OpCompositeExtract(f32_id, texcoord, 0),
+                                             OpCompositeExtract(f32_id, texcoord, 1), texcoord0_w)};
+-        if (projection) {
++        if (projection && !tex_snap) {
+             return OpImageSampleProjImplicitLod(vec_ids.Get(4), sampled_image, coord);
++        } else if (projection) {
++            // Divided here (as textureProj does) so the GammaOS sampling modes apply to
++            // projected 2D textures too (games composite offscreen renders this way).
++            const Id w2{OpCompositeConstruct(vec_ids.Get(2), texcoord0_w, texcoord0_w)};
++            const Id projected{OpFDiv(vec_ids.Get(2), texcoord, w2)};
++            return OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image,
++                                            snap_coord(sampled_image, projected));
+         } else {
+             return OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image, coord);
+         }
+diff --git a/src/video_core/shader/generator/uber_fs_shader_gen.cpp b/src/video_core/shader/generator/uber_fs_shader_gen.cpp
+index eba3162..b76d971 100644
+--- a/src/video_core/shader/generator/uber_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/uber_fs_shader_gen.cpp
+@@ -144,8 +144,34 @@ float byteround(float x) { return round(x * 255.0) * (1.0 / 255.0); }
+ vec2 byteround(vec2 x) { return round(x * 255.0) * (1.0 / 255.0); }
+ vec3 byteround(vec3 x) { return round(x * 255.0) * (1.0 / 255.0); }
+ vec4 byteround(vec4 x) { return round(x * 255.0) * (1.0 / 255.0); }
++// GammaOS: orthographic draws (clip w = 1, sprites and UI) sample the nearest texel
+ // (tex_lod_bias.w = 1) or sharp bilinear (2: nearest up to the whole-pixel scale, a one
++// output pixel linear blend across texel seams); 3D draws keep the linear sampler unless
+ // tex_lod_bias.w is 3 (sharp bilinear everywhere) or 4 (the nearest texel on 3D).
++vec2 snap2d(vec2 tc, ivec2 size) {
++    bool ortho = abs(gl_FragCoord.w - 1.0) < 1e-4;
++    if (tex_lod_bias.w > 2.5 || (tex_lod_bias.w > 0.5 && ortho)) {
++        vec2 s = vec2(size);
++        vec2 texel = tc * s;
++        // Sharp bilinear: modes 2 and 3, and mode 4 for 2D (mode 4 3D takes the nearest texel).
++        if (tex_lod_bias.w > 1.5 && (tex_lod_bias.w < 3.5 || ortho)) {
++            vec2 fw = fwidth(texel);
++            // Not enlarged (a texel covers about one output pixel or less, like a 1:1 composite
++            // of an offscreen render): sharp bilinear would only be linear there and blur it.
++            // 2D takes the nearest texel; minified 3D keeps the linear sampler.
++            if (max(fw.x, fw.y) > 0.75) {
++                return ortho ? (floor(texel) + 0.5) / s : tc;
++            }
++            vec2 scale = max(floor(1.0 / max(fw, vec2(1e-6))), vec2(1.0));
++            vec2 d = fract(texel) - 0.5;
++            vec2 range = 0.5 - 0.5 / scale;
++            return (floor(texel) + (d - clamp(d, -range, range)) * scale + 0.5) / s;
++        }
++        return (floor(texel) + 0.5) / s;
++    }
++    return tc;
++}
++
+ float getLod(vec2 coord) {
+     vec2 d = max(abs(dFdx(coord)), abs(dFdy(coord)));
+     return log2(max(d.x, d.y));

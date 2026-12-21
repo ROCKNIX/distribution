@@ -1,0 +1,624 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: cheaper fragment shaders (texture units, lighting, LOD)
+
+diff --git a/src/video_core/rasterizer_accelerated.cpp b/src/video_core/rasterizer_accelerated.cpp
+index d2a9856..87e3568 100644
+--- a/src/video_core/rasterizer_accelerated.cpp
++++ b/src/video_core/rasterizer_accelerated.cpp
+@@ -206,7 +206,12 @@ void RasterizerAccelerated::SyncDrawUniforms() {
+         const auto pica_textures = regs.texturing.GetTextures();
+         for (u32 tex_index = 0; tex_index < 3; tex_index++) {
+             const auto& config = pica_textures[tex_index].config;
+-            fs_data.tex_lod_bias[tex_index] = config.lod.bias / 256.0f;
++            // GammaOS: with one mip level and the same minification and magnification
++            // filter the level of detail cannot change the sample, so the shader may skip
++            // computing it (sentinel bias, see the SPIR-V fragment generator).
++            const bool lod_irrelevant = config.lod.max_level == 0 &&
++                                        config.mag_filter == config.min_filter;
++            fs_data.tex_lod_bias[tex_index] = lod_irrelevant ? 1e30f : config.lod.bias / 256.0f;
+             fs_data.tex_border_color[tex_index] = ColorRGBA8(config.border_color.raw);
+         }
+         fs_data_dirty = true;
+diff --git a/src/video_core/renderer_vulkan/vk_gammaos_game_prop.h b/src/video_core/renderer_vulkan/vk_gammaos_game_prop.h
+new file mode 100644
+index 0000000..8f7652a
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_gammaos_game_prop.h
+@@ -0,0 +1,24 @@
++// GammaOS per game switches for the renderer.
++//
++// The frontend publishes a game's override values (or the global ones when the override
++// has no line) as sys.gammaos.azahar_nano.<key> at every launch; the persist prop is the
++// fallback (tests set it). Read once at startup by the code that latches a switch.
++#pragma once
++
++#include <cstdio>
++#include <sys/system_properties.h>
++
++namespace GammaGameProp {
++
++inline void Get(const char* key, char* out /* PROP_VALUE_MAX */) {
++    char name[128] = {};   // longer than PROP_NAME_MAX: these names are over 32 characters
++    std::snprintf(name, sizeof(name), "sys.gammaos.azahar_nano.%s", key);
++    out[0] = '\0';
++    __system_property_get(name, out);
++    if (out[0] == '\0') {
++        std::snprintf(name, sizeof(name), "persist.gammaos.azahar_nano.%s", key);
++        __system_property_get(name, out);
++    }
++}
++
++} // namespace GammaGameProp
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 561f9d8..b1d1ffb 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -24,6 +24,23 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include <fstream>
++#include "video_core/renderer_vulkan/vk_gammaos_game_prop.h"
++
++namespace {
++// GammaOS fragment generator switches, persist.gammaos.azahar_nano.<key> (on unless 0).
++u8 GammaFsProp(const char* key) {
++    char v[PROP_VALUE_MAX] = {};
++    __system_property_get((std::string("persist.gammaos.azahar_nano.") + key).c_str(), v);
++    return v[0] == '0' ? 0 : 1;
++}
++// Approximation switches, persist.gammaos.azahar_nano.<key>: a number, 0 (default) = off.
++u8 GammaFsPropInt(const char* key) {
++    char v[PROP_VALUE_MAX] = {};
++    GammaGameProp::Get(key, v);
++    const int n = atoi(v);
++    return static_cast<u8>(n < 0 ? 0 : n > 255 ? 255 : n);
++}
++} // namespace
+ #include <algorithm>
+ #include "video_core/renderer_vulkan/vk_render_manager.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -132,6 +149,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         .vertex_depth = instance.UseVertexDepth(),
+         .vd_keep_fs_depth = Settings::values.gammaos_vd_keep_fs_depth,
+         .hw_scissor = Settings::values.gammaos_hw_scissor,
++        .light_skip = GammaFsProp("light_skip"),
++        .no_shadow = GammaFsPropInt("no_shadow_map"),
++        .light_max = GammaFsPropInt("light_max"),
+         .vk_disable_spirv_optimizer = Settings::values.disable_spirv_optimizer.GetValue(),
+         .vk_use_spirv_generator = Settings::values.spirv_shader_gen.GetValue(),
+         .is_vulkan = true,
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4e553a3..ea699e2 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -26,6 +26,7 @@
+ #include <cstring>
+ #include "video_core/gpu.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "video_core/renderer_vulkan/vk_gammaos_game_prop.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture/texture_decode.h"
+ 
+@@ -806,6 +807,17 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     SyncDrawState();
+ 
+     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
++    // GammaOS approximation (no_shadow_map=1, per game): the shadow map passes are not drawn
++    // at all; the fragment shaders read the map as unshadowed (Profile::no_shadow). Latched
++    // at startup like the other generator switches.
++    static const bool no_shadow_map = [] {
++        char v[PROP_VALUE_MAX] = {};
++        GammaGameProp::Get("no_shadow_map", v);
++        return v[0] == '1';
++    }();
++    if (shadow_rendering && no_shadow_map) {
++        return true;
++    }
+     const bool has_stencil = regs.framebuffer.HasStencil();
+ 
+     const bool write_color_fb = shadow_rendering || pipeline_info.GetFinalColorWriteMask(instance);
+@@ -1251,6 +1263,15 @@ void RasterizerVulkan::SyncAndUploadLUTsLF() {
+         for (u32 i = 0; i < source_lut.size(); i++) {
+             new_data[i] = {source_lut[i].ToFloat(), source_lut[i].DiffToFloat()};
+         }
++        // GammaOS light skip: the zero head and tail of a distance attenuation table.
++        if (index >= 16 && index < 24) {
++            const auto zero = [&](u32 i) { return new_data[i].x == 0.f && new_data[i].y == 0.f; };
++            int lo = 0;
++            while (lo < 256 && zero(static_cast<u32>(lo))) lo++;
++            int hi = 256;
++            while (hi > lo && zero(static_cast<u32>(hi - 1))) hi--;
++            fs_data.light_dist_skip[index - 16] = {lo, hi, 0, 0};
++        }
+         fs_data.lighting_lut_offset[index / 4][index % 4] =
+             static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
+         fs_data_dirty = true;
+diff --git a/src/video_core/shader/generator/glsl_shader_gen.cpp b/src/video_core/shader/generator/glsl_shader_gen.cpp
+index 038bce0..e29a42e 100644
+--- a/src/video_core/shader/generator/glsl_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_shader_gen.cpp
+@@ -22,7 +22,7 @@ layout (binding = 0, std140) uniform vs_pica_data {
+ #endif
+     uint b;
+     uvec4 i[4];
+-    vec4 f[96];
++    vec4 f[128];
+ } uniforms;
+ )";
+ 
+diff --git a/src/video_core/shader/generator/profile.h b/src/video_core/shader/generator/profile.h
+index 4fce020..341bbc2 100644
+--- a/src/video_core/shader/generator/profile.h
++++ b/src/video_core/shader/generator/profile.h
+@@ -37,6 +37,9 @@ struct Profile {
+     u8 vertex_depth{};   // GammaOS tweak, see Settings::gammaos_vertex_depth
+     u8 vd_keep_fs_depth{};
+     u8 hw_scissor{};     // GammaOS tweak, see Settings::gammaos_hw_scissor
++    u8 light_skip{};     // GammaOS: a light whose attenuation is zero skips its lookups (SPIR-V)
++    u8 no_shadow{};      // GammaOS approximation: shadow map samples read as unshadowed (SPIR-V)
++    u8 light_max{};      // GammaOS approximation: at most this many light slots per pixel, 0 = all
+ 
+     u8 has_gl_ext_framebuffer_fetch{};
+     u8 has_gl_arm_framebuffer_fetch{};
+diff --git a/src/video_core/shader/generator/shader_uniforms.cpp b/src/video_core/shader/generator/shader_uniforms.cpp
+index ddb9888..67951fe 100644
+--- a/src/video_core/shader/generator/shader_uniforms.cpp
++++ b/src/video_core/shader/generator/shader_uniforms.cpp
+@@ -21,6 +21,9 @@ void VSPicaUniformData::SetFromRegs(const Pica::ShaderSetup& setup) {
+         f[j] = Common::MakeVec<f32>(value.x.ToFloat32(), value.y.ToFloat32(), value.z.ToFloat32(),
+                                     value.w.ToFloat32());
+     }
++    for (u32 j = static_cast<u32>(setup.uniforms.f.size()); j < f.size(); j++) {
++        f[j] = Common::MakeVec<f32>(1.f, 1.f, 1.f, 1.f);
++    }
+ }
+ 
+ } // namespace Pica::Shader::Generator
+diff --git a/src/video_core/shader/generator/shader_uniforms.h b/src/video_core/shader/generator/shader_uniforms.h
+index e632a74..727d383 100644
+--- a/src/video_core/shader/generator/shader_uniforms.h
++++ b/src/video_core/shader/generator/shader_uniforms.h
+@@ -119,9 +119,12 @@ struct VSPicaUniformData {
+ 
+     u32 b;
+     alignas(16) std::array<Common::Vec4u, 4> i;
+-    alignas(16) std::array<Common::Vec4f, 96> f;
++    // GammaOS: 128 entries so that an address register read lands in the table for any
++    // 7 bit index; entries 96 to 127 hold the 1.0 the PICA returns there, which saves the
++    // vertex shader a compare and a vec4 select on every relative uniform read.
++    alignas(16) std::array<Common::Vec4f, 128> f;
+ };
+-static_assert(sizeof(VSPicaUniformData) == 1616,
++static_assert(sizeof(VSPicaUniformData) == 2128,
+               "The size of the VSPicaUniformData does not match the structure in the shader");
+ static_assert(sizeof(VSPicaUniformData) < 16384,
+               "VSPicaUniformData structure must be less than 16kb as per the OpenGL spec");
+diff --git a/src/video_core/shader/generator/spv_fs_shader_gen.cpp b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+index a6bf758..be54bbc 100644
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -53,8 +53,52 @@ void FragmentModule::Generate() {
+     WriteDepth();
+     WriteScissor();
+ 
+-    // Write shader bytecode to emulate all enabled PICA lights
+-    WriteLighting();
++    // GammaOS: sample every texture unit the TEV stages or the lighting read once, here at
++    // the top level of main, so the stages share one sample per unit instead of calling the
++    // sampling function for every source that names the unit.
++    {
++        using Source = TexturingRegs::TevStageConfig::Source;
++        std::array<bool, NUM_TEX_UNITS> used{};
++        lighting_read = false;
++        for (const TexturingRegs::TevStageConfig stage : config.texture.tev_stages) {
++            for (const Source src : {stage.color_source1.Value(), stage.color_source2.Value(),
++                                     stage.color_source3.Value(), stage.alpha_source1.Value(),
++                                     stage.alpha_source2.Value(), stage.alpha_source3.Value()}) {
++                if (src >= Source::Texture0 && src <= Source::Texture3) {
++                    used[static_cast<u32>(src) - static_cast<u32>(Source::Texture0)] = true;
++                }
++                if (src == Source::PrimaryFragmentColor || src == Source::SecondaryFragmentColor) {
++                    lighting_read = true;
++                }
++            }
++        }
++        if (config.lighting.enable && lighting_read) {
++            if (config.lighting.bump_mode != LightingRegs::LightingBumpMode::None) {
++                used[config.lighting.bump_selector] = true;
++            }
++            if (config.lighting.enable_shadow) {
++                used[config.lighting.shadow_selector] = true;
++            }
++        }
++        for (u32 unit = 0; unit < NUM_TEX_UNITS; ++unit) {
++            if (used[unit]) {
++                tex_sample[unit] = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[unit]);
++            }
++        }
++    }
++
++    // Write shader bytecode to emulate all enabled PICA lights. Lighting only reaches the
++    // output through the fragment colors, so it is left out when no stage reads them.
++    // GammaOS experiment (persist.gammaos.azahar_nano.nolight_test=1, picture WRONG): leave
++    // lighting out to measure its share of the GPU time.
++    static const bool nolight_test = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.nolight_test", v);
++        return v[0] == '1';
++    }();
++    if (lighting_read && !nolight_test) {
++        WriteLighting();
++    }
+ 
+     combiner_buffer = ConstF32(0.f, 0.f, 0.f, 0.f);
+     next_combiner_buffer = GetShaderDataMember(vec_ids.Get(4), ConstS32(26));
+@@ -234,7 +278,7 @@ void FragmentModule::WriteLighting() {
+     // Compute fragment normals and tangents
+     const auto perturbation = [&]() -> Id {
+         const Id texel{
+-            OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.bump_selector])};
++            SampleTexUnit(lighting.bump_selector)};
+         const Id texel_rgb{OpVectorShuffle(vec_ids.Get(3), texel, texel, 0, 1, 2)};
+         const Id rgb_mul_two{OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(2.f))};
+         return OpFSub(vec_ids.Get(3), rgb_mul_two, ConstF32(1.f, 1.f, 1.f));
+@@ -331,8 +375,15 @@ void FragmentModule::WriteLighting() {
+     const Id tangent{quaternion_rotate(normalized_normquat, surface_tangent)};
+ 
+     Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
+-    if (lighting.enable_shadow) {
+-        shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
++    // GammaOS experiment (persist.gammaos.azahar_nano.noshadow_test=1, picture WRONG): no
++    // shadow map sample, to measure its share of the GPU time.
++    static const bool noshadow_test = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.noshadow_test", v);
++        return v[0] == '1';
++    }();
++    if (lighting.enable_shadow && !noshadow_test) {
++        shadow = SampleTexUnit(lighting.shadow_selector);
+         if (lighting.shadow_invert) {
+             shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
+         }
+@@ -420,8 +471,14 @@ void FragmentModule::WriteLighting() {
+         }
+     };
+ 
++    // GammaOS approximation (Profile::light_max): only the first light_max slots are
++    // emulated; the Fresnel term then applies to the last emulated slot.
++    const u32 num_lights = profile.light_max != 0
++                               ? std::min<u32>(lighting.src_num, profile.light_max)
++                               : static_cast<u32>(lighting.src_num);
++
+     // Write the code to emulate each enabled light
+-    for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
++    for (u32 light_index = 0; light_index < num_lights; ++light_index) {
+         const auto& light_config = lighting.lights[light_index];
+ 
+         const auto GetLightMember = [&](s32 member) -> Id {
+@@ -440,6 +497,82 @@ void FragmentModule::WriteLighting() {
+         }
+ 
+         light_distance = OpLength(f32_id, light_vector);
++
++        const bool spot_enabled =
++            light_config.spot_atten_enable &&
++            LightingRegs::IsLightingSamplerSupported(
++                lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation);
++        const bool fresnel_light =
++            light_index == num_lights - 1 && lighting.lut_fr.enable &&
++            LightingRegs::IsLightingSamplerSupported(lighting.config,
++                                                     LightingRegs::LightingSampler::Fresnel);
++
++        // GammaOS light skip: every term of this light is multiplied by its distance and
++        // spotlight attenuation, so a pixel this light does not reach can skip the light's
++        // vector math, lookups and accumulation (a scene with eight attenuated lights usually
++        // has most of them out of reach of any one pixel). Two structured branches: one on the
++        // distance attenuation index falling in the table's zero head or tail (ranges computed
++        // when the table is uploaded, light_dist_skip), taken before the normalizations, and
++        // one on the attenuation product being zero after the lookups. The sums are merged
++        // back with phis; the result is exactly the unskipped one since zero adds zero.
++        const bool skip_light = profile.light_skip && (light_config.dist_atten_enable || spot_enabled);
++        struct SkipScope {
++            Id pre{}, merge{}, diffuse{}, specular{};
++        };
++        boost::container::small_vector<SkipScope, 2> skip_scopes;
++        const auto open_skip = [&](Id lit) {
++            SkipScope scope{};
++            scope.pre = OpLabel();
++            OpBranch(scope.pre);
++            AddLabel(scope.pre);
++            const Id lit_label{OpLabel()};
++            scope.merge = OpLabel();
++            scope.diffuse = diffuse_sum;
++            scope.specular = specular_sum;
++            OpSelectionMerge(scope.merge, spv::SelectionControlMask::MaskNone);
++            OpBranchConditional(lit, lit_label, scope.merge);
++            AddLabel(lit_label);
++            skip_scopes.push_back(scope);
++        };
++        const auto close_skips = [&]() {
++            while (!skip_scopes.empty()) {
++                const SkipScope scope{skip_scopes.back()};
++                skip_scopes.pop_back();
++                const Id lit_end_label{OpLabel()};
++                OpBranch(lit_end_label);
++                AddLabel(lit_end_label);
++                OpBranch(scope.merge);
++                AddLabel(scope.merge);
++                diffuse_sum = OpPhi(vec_ids.Get(4), diffuse_sum, lit_end_label, scope.diffuse,
++                                    scope.pre);
++                specular_sum = OpPhi(vec_ids.Get(4), specular_sum, lit_end_label,
++                                     scope.specular, scope.pre);
++            }
++        };
++
++        // Distance attenuation lookup index, and the early skip on its zero range (the
++        // Fresnel light keeps the late branch only: its lookup needs the vectors anyway).
++        Id dist_index_clamped{};
++        if (light_config.dist_atten_enable) {
++            const Id dist_atten_scale{GetLightMember(7)};
++            const Id dist_atten_bias{GetLightMember(6)};
++            const Id index{OpFma(f32_id, dist_atten_scale, light_distance, dist_atten_bias)};
++            dist_index_clamped = OpFClamp(f32_id, index, ConstF32(0.f), ConstF32(1.f));
++            if (skip_light && !fresnel_light) {
++                // The table index exactly as lookup_lighting_lut_unsigned computes it.
++                const Id pos_floor{OpFloor(f32_id, OpFMul(f32_id, dist_index_clamped, ConstF32(256.f)))};
++                const Id index_i{OpConvertFToS(
++                    i32_id, OpFClamp(f32_id, pos_floor, ConstF32(0.f), ConstF32(255.f)))};
++                const Id light_num{
++                    ConstS32(static_cast<s32>(lighting.lights[light_index].num.Value()))};
++                const Id lo{GetShaderDataMember(i32_id, ConstS32(30), light_num, ConstS32(0))};
++                const Id hi{GetShaderDataMember(i32_id, ConstS32(30), light_num, ConstS32(1))};
++                const Id in_range{OpLogicalAnd(bool_id, OpSGreaterThanEqual(bool_id, index_i, lo),
++                                               OpSLessThan(bool_id, index_i, hi))};
++                open_skip(in_range);
++            }
++        }
++
+         light_vector = OpNormalize(vec_ids.Get(3), light_vector);
+ 
+         spot_dir = GetLightMember(5);
+@@ -460,9 +593,7 @@ void FragmentModule::WriteLighting() {
+ 
+         // If enabled, compute spot light attenuation value
+         Id spot_atten{ConstF32(1.f)};
+-        if (light_config.spot_atten_enable &&
+-            LightingRegs::IsLightingSamplerSupported(
+-                lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
++        if (spot_enabled) {
+             const Id value{
+                 get_lut_value(LightingRegs::SpotlightAttenuationSampler(light_config.num),
+                               light_config.num, lighting.lut_sp.type, lighting.lut_sp.abs_input)};
+@@ -472,13 +603,9 @@ void FragmentModule::WriteLighting() {
+         // If enabled, compute distance attenuation value
+         Id dist_atten{ConstF32(1.f)};
+         if (light_config.dist_atten_enable) {
+-            const Id dist_atten_scale{GetLightMember(7)};
+-            const Id dist_atten_bias{GetLightMember(6)};
+-            const Id index{OpFma(f32_id, dist_atten_scale, light_distance, dist_atten_bias)};
+-            const Id clamped_index{OpFClamp(f32_id, index, ConstF32(0.f), ConstF32(1.f))};
+             const Id sampler{ConstS32(
+                 static_cast<s32>(LightingRegs::DistanceAttenuationSampler(light_config.num)))};
+-            dist_atten = lookup_lighting_lut_unsigned(sampler, clamped_index);
++            dist_atten = lookup_lighting_lut_unsigned(sampler, dist_index_clamped);
+         }
+ 
+         if (light_config.geometric_factor_0 || light_config.geometric_factor_1) {
+@@ -489,6 +616,30 @@ void FragmentModule::WriteLighting() {
+             geo_factor = OpSelect(f32_id, is_geo_factor_zero, ConstF32(0.f), dot_div_geo);
+         }
+ 
++        // Fresnel
++        // Note: only the last entry in the light slots applies the Fresnel factor
++        if (fresnel_light) {
++            // Lookup fresnel LUT value
++            Id value{get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
++                                   lighting.lut_fr.type, lighting.lut_fr.abs_input)};
++            value = OpFMul(f32_id, ConstF32(lighting.lut_fr.GetScale()), value);
++
++            // Enabled for diffuse lighting alpha component
++            if (lighting.enable_primary_alpha) {
++                diffuse_sum = OpCompositeInsert(vec_ids.Get(4), value, diffuse_sum, 3);
++            }
++
++            // Enabled for the specular lighting alpha component
++            if (lighting.enable_secondary_alpha) {
++                specular_sum = OpCompositeInsert(vec_ids.Get(4), value, specular_sum, 3);
++            }
++        }
++
++        if (skip_light) {
++            const Id atten{OpFMul(f32_id, dist_atten, spot_atten)};
++            open_skip(OpFOrdGreaterThan(bool_id, atten, ConstF32(0.f)));
++        }
++
+         // Specular 0 component
+         Id d0_lut_value{ConstF32(1.f)};
+         if (lighting.lut_d0.enable &&
+@@ -563,27 +714,6 @@ void FragmentModule::WriteLighting() {
+             specular_1 = OpVectorTimesScalar(vec_ids.Get(3), specular_1, geo_factor);
+         }
+ 
+-        // Fresnel
+-        // Note: only the last entry in the light slots applies the Fresnel factor
+-        if (light_index == lighting.src_num - 1 && lighting.lut_fr.enable &&
+-            LightingRegs::IsLightingSamplerSupported(lighting.config,
+-                                                     LightingRegs::LightingSampler::Fresnel)) {
+-            // Lookup fresnel LUT value
+-            Id value{get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
+-                                   lighting.lut_fr.type, lighting.lut_fr.abs_input)};
+-            value = OpFMul(f32_id, ConstF32(lighting.lut_fr.GetScale()), value);
+-
+-            // Enabled for diffuse lighting alpha component
+-            if (lighting.enable_primary_alpha) {
+-                diffuse_sum = OpCompositeInsert(vec_ids.Get(4), value, diffuse_sum, 3);
+-            }
+-
+-            // Enabled for the specular lighting alpha component
+-            if (lighting.enable_secondary_alpha) {
+-                specular_sum = OpCompositeInsert(vec_ids.Get(4), value, specular_sum, 3);
+-            }
+-        }
+-
+         const bool shadow_primary_enable = lighting.shadow_primary && light_config.shadow_enable;
+         const bool shadow_secondary_enable =
+             lighting.shadow_secondary && light_config.shadow_enable;
+@@ -617,6 +747,8 @@ void FragmentModule::WriteLighting() {
+         const Id specular_sum_rgba{PadVectorF32(specular_sum_rgb, vec_ids.Get(4), 0.f)};
+         diffuse_sum = OpFAdd(vec_ids.Get(4), diffuse_sum, diffuse_sum_rgba);
+         specular_sum = OpFAdd(vec_ids.Get(4), specular_sum, specular_sum_rgba);
++
++        close_skips();
+     }
+ 
+     // Apply shadow attenuation to alpha components if enabled
+@@ -769,6 +901,11 @@ Id FragmentModule::CompareShadow(Id pixel, Id z) {
+ }
+ 
+ Id FragmentModule::SampleShadow() {
++    // GammaOS approximation (Profile::no_shadow): the shadow map is not rendered, so a
++    // shadow sample reads as fully lit.
++    if (profile.no_shadow) {
++        return ConstF32(1.f, 1.f, 1.f, 1.f);
++    }
+     Id texcoord0{OpLoad(vec_ids.Get(2), texcoord_id[0])};
+     const Id texcoord0_w{OpLoad(f32_id, texcoord0_w_id)};
+     if (!config.texture.shadow_texture_orthographic) {
+@@ -983,6 +1120,22 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
+     // (See OpenGL 4.6 spec, 8.14.1 - Scale Factor and Level-of-Detail)
+     const auto sample_lod = [&](Id tex_id) {
+         const Id sampled_image{OpLoad(TypeSampledImage(image2d_id), tex_id)};
++        // GammaOS: the rasterizer sets the bias to 1e30 when the level of detail cannot change
++        // the sample (one mip level, same min and mag filter): sample level 0 directly and skip
++        // the size query, the derivatives and the log2.
++        const Id bias_value{GetShaderDataMember(f32_id, ConstS32(27), ConstU32(texture_unit))};
++        const Id lod_irrelevant{OpFOrdGreaterThan(bool_id, bias_value, ConstF32(1e29f))};
++        const Id fast_label{OpLabel()};
++        const Id slow_label{OpLabel()};
++        const Id merge_label{OpLabel()};
++        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(lod_irrelevant, fast_label, slow_label);
++        AddLabel(fast_label);
++        const Id fast_sample{OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, texcoord,
++                                                      spv::ImageOperandsMask::Lod,
++                                                      ConstF32(0.f))};
++        OpBranch(merge_label);
++        AddLabel(slow_label);
+         const Id tex_image{OpImage(image2d_id, sampled_image)};
+         const Id tex_size{OpImageQuerySizeLod(ivec_ids.Get(2), tex_image, ConstS32(0))};
+         const Id coord{OpFMul(vec_ids.Get(2), texcoord, OpConvertSToF(vec_ids.Get(2), tex_size))};
+@@ -992,10 +1145,12 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
+         const Id dx_dy_max{
+             OpFMax(f32_id, OpCompositeExtract(f32_id, d, 0), OpCompositeExtract(f32_id, d, 1))};
+         const Id lod{OpLog2(f32_id, dx_dy_max)};
+-        const Id lod_bias{GetShaderDataMember(f32_id, ConstS32(27), ConstU32(texture_unit))};
+-        const Id biased_lod{OpFAdd(f32_id, lod, lod_bias)};
+-        return OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, texcoord,
+-                                        spv::ImageOperandsMask::Lod, biased_lod);
++        const Id biased_lod{OpFAdd(f32_id, lod, bias_value)};
++        const Id slow_sample{OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, texcoord,
++                                                      spv::ImageOperandsMask::Lod, biased_lod)};
++        OpBranch(merge_label);
++        AddLabel(merge_label);
++        return OpPhi(vec_ids.Get(4), fast_sample, fast_label, slow_sample, slow_label);
+     };
+ 
+     const auto sample_3d = [&](Id tex_id, bool projection) {
+@@ -1285,6 +1440,18 @@ Id FragmentModule::SampleProcTexColor(Id lut_coord, Id level) {
+ }
+ 
+ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
++    // GammaOS experiment (persist.gammaos.azahar_nano.lut_const_test=1, picture WRONG): no
++    // texel buffer fetch, to measure the share of the lighting LUT fetches in the GPU time.
++    static const bool lut_const_test = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.lut_const_test", v);
++        return v[0] == '1';
++    }();
++    if (lut_const_test) {
++        const Id fake{OpConvertSToF(f32_id, OpIAdd(i32_id, lut_index, index))};
++        return OpFma(f32_id, fake, delta, ConstF32(0.5f));
++    }
++
+     // Only load the texture buffer lut once
+     if (!Sirit::ValidId(texture_buffer_lut_lf)) {
+         texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+@@ -1300,6 +1467,13 @@ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
+     return OpFma(f32_id, entry_g, delta, entry_r);
+ }
+ 
++Id FragmentModule::SampleTexUnit(u32 unit) {
++    if (tex_sample[unit].value != 0) {
++        return tex_sample[unit];
++    }
++    return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[unit]);
++}
++
+ Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {
+     using Source = TevStageConfig::Source;
+     switch (source) {
+@@ -1310,13 +1484,13 @@ Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {
+     case Source::SecondaryFragmentColor:
+         return secondary_fragment_color;
+     case Source::Texture0:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[0]);
++        return SampleTexUnit(0);
+     case Source::Texture1:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[1]);
++        return SampleTexUnit(1);
+     case Source::Texture2:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[2]);
++        return SampleTexUnit(2);
+     case Source::Texture3:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[3]);
++        return SampleTexUnit(3);
+     case Source::PreviousBuffer:
+         return combiner_buffer;
+     case Source::Constant:
+@@ -1552,23 +1726,27 @@ void FragmentModule::DefineUniformStructs() {
+     const Id lighting_lut_array_id{TypeArray(ivec_ids.Get(4), ConstU32(NUM_LIGHTING_SAMPLERS / 4))};
+     const Id const_color_array_id{TypeArray(vec_ids.Get(4), ConstU32(NUM_TEV_STAGES))};
+     const Id border_color_array_id{TypeArray(vec_ids.Get(4), ConstU32(NUM_NON_PROC_TEX_UNITS))};
++    const Id light_dist_skip_array_id{TypeArray(ivec_ids.Get(4), ConstU32(NUM_LIGHTS))};
+ 
+     const Id shader_data_struct_id{
+         TypeStruct(i32_id, i32_id, f32_id, f32_id, f32_id, f32_id, i32_id, i32_id, i32_id, i32_id,
+                    i32_id, i32_id, i32_id, i32_id, i32_id, i32_id, f32_id, i32_id,
+                    lighting_lut_array_id, vec_ids.Get(3), vec_ids.Get(2), vec_ids.Get(2),
+                    vec_ids.Get(2), vec_ids.Get(3), light_src_array_id, const_color_array_id,
+-                   vec_ids.Get(4), vec_ids.Get(3), border_color_array_id, vec_ids.Get(4))};
++                   vec_ids.Get(4), vec_ids.Get(4), border_color_array_id, vec_ids.Get(4),
++                   light_dist_skip_array_id)};
+ 
+     constexpr std::array light_src_offsets{0u, 16u, 32u, 48u, 64u, 80u, 92u, 96u};
+     constexpr std::array shader_data_offsets{
+         0u,  4u,  8u,  12u, 16u,  20u,  24u,  28u,  32u,  36u,  40u,   44u,   48u,   52u,   56u,
+-        60u, 64u, 68u, 80u, 176u, 192u, 200u, 208u, 224u, 240u, 1136u, 1232u, 1248u, 1264u, 1312u};
++        60u, 64u, 68u, 80u, 176u, 192u, 200u, 208u, 224u, 240u, 1136u, 1232u, 1248u, 1264u, 1312u,
++        1600u};
+ 
+     Decorate(lighting_lut_array_id, spv::Decoration::ArrayStride, 16u);
+     Decorate(light_src_array_id, spv::Decoration::ArrayStride, 112u);
+     Decorate(const_color_array_id, spv::Decoration::ArrayStride, 16u);
+     Decorate(border_color_array_id, spv::Decoration::ArrayStride, 16u);
++    Decorate(light_dist_skip_array_id, spv::Decoration::ArrayStride, 16u);
+     for (u32 i = 0; i < static_cast<u32>(light_src_offsets.size()); i++) {
+         MemberDecorate(light_src_struct_id, i, spv::Decoration::Offset, light_src_offsets[i]);
+     }
+diff --git a/src/video_core/shader/generator/spv_fs_shader_gen.h b/src/video_core/shader/generator/spv_fs_shader_gen.h
+index a1636bc..82c8267 100644
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.h
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.h
+@@ -281,6 +281,12 @@ private:
+     Id alpha_results_3{};
+ 
+     Id sample_tex_unit_func[NUM_TEX_UNITS]{};
++    /// GammaOS: each texture unit the shader reads, sampled once at the top of main
++    /// (the sampling is a pure function of fixed coordinates; every use shares the result).
++    Id tex_sample[NUM_TEX_UNITS]{};
++    Id SampleTexUnit(u32 unit);
++    /// GammaOS: a combiner stage reads the fragment lighting colors.
++    bool lighting_read = false;
+     Id noise1d_table{};
+     Id noise2d_table{};
+     Id lut_offsets{};

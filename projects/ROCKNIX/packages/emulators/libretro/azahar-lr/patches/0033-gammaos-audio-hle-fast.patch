@@ -1,0 +1,257 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: faster HLE audio resampler and filters
+
+diff --git a/src/audio_core/hle/filter.cpp b/src/audio_core/hle/filter.cpp
+index 7170aea..5b102e0 100644
+--- a/src/audio_core/hle/filter.cpp
++++ b/src/audio_core/hle/filter.cpp
+@@ -9,6 +9,7 @@
+ #include "audio_core/hle/filter.h"
+ #include "audio_core/hle/shared_memory.h"
+ #include "common/common_types.h"
++#include "common/gammaos_tweak.h"
+ 
+ namespace AudioCore::HLE {
+ 
+@@ -38,12 +39,24 @@ void SourceFilters::ProcessFrame(StereoFrame16& frame) {
+     if (!simple_filter_enabled && !biquad_filter_enabled)
+         return;
+ 
++    // persist.gammaos.azahar_nano.audio_fast=0 keeps the per sample calls; default Mali only.
++    static const bool whole_frame =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.audio_fast");
++
+     if (simple_filter_enabled) {
+-        FilterFrame(frame, simple_filter);
++        if (whole_frame) {
++            simple_filter.ProcessFrame(frame);
++        } else {
++            FilterFrame(frame, simple_filter);
++        }
+     }
+ 
+     if (biquad_filter_enabled) {
+-        FilterFrame(frame, biquad_filter);
++        if (whole_frame) {
++            biquad_filter.ProcessFrame(frame);
++        } else {
++            FilterFrame(frame, biquad_filter);
++        }
+     }
+ }
+ 
+@@ -112,4 +125,43 @@ std::array<s16, 2> SourceFilters::BiquadFilter::ProcessSample(const std::array<s
+     return y0;
+ }
+ 
++void SourceFilters::SimpleFilter::ProcessFrame(StereoFrame16& frame) {
++    s32 y1_0 = y1[0], y1_1 = y1[1];
++    for (auto& sample : frame) {
++        const s32 t0 = (b0 * sample[0] + a1 * y1_0) >> 15;
++        const s32 t1 = (b0 * sample[1] + a1 * y1_1) >> 15;
++        y1_0 = static_cast<s16>(std::clamp(t0, -32768, 32767));
++        y1_1 = static_cast<s16>(std::clamp(t1, -32768, 32767));
++        sample[0] = static_cast<s16>(y1_0);
++        sample[1] = static_cast<s16>(y1_1);
++    }
++    y1 = {static_cast<s16>(y1_0), static_cast<s16>(y1_1)};
++}
++
++void SourceFilters::BiquadFilter::ProcessFrame(StereoFrame16& frame) {
++    s32 x1_0 = x1[0], x1_1 = x1[1], x2_0 = x2[0], x2_1 = x2[1];
++    s32 y1_0 = y1[0], y1_1 = y1[1], y2_0 = y2[0], y2_1 = y2[1];
++    for (auto& sample : frame) {
++        const s32 x0_0 = sample[0], x0_1 = sample[1];
++        const s32 t0 = (b0 * x0_0 + b1 * x1_0 + b2 * x2_0 + a1 * y1_0 + a2 * y2_0) >> 14;
++        const s32 t1 = (b0 * x0_1 + b1 * x1_1 + b2 * x2_1 + a1 * y1_1 + a2 * y2_1) >> 14;
++        const s32 y0_0 = static_cast<s16>(std::clamp(t0, -32768, 32767));
++        const s32 y0_1 = static_cast<s16>(std::clamp(t1, -32768, 32767));
++        x2_0 = x1_0;
++        x2_1 = x1_1;
++        x1_0 = x0_0;
++        x1_1 = x0_1;
++        y2_0 = y1_0;
++        y2_1 = y1_1;
++        y1_0 = y0_0;
++        y1_1 = y0_1;
++        sample[0] = static_cast<s16>(y0_0);
++        sample[1] = static_cast<s16>(y0_1);
++    }
++    x1 = {static_cast<s16>(x1_0), static_cast<s16>(x1_1)};
++    x2 = {static_cast<s16>(x2_0), static_cast<s16>(x2_1)};
++    y1 = {static_cast<s16>(y1_0), static_cast<s16>(y1_1)};
++    y2 = {static_cast<s16>(y2_0), static_cast<s16>(y2_1)};
++}
++
+ } // namespace AudioCore::HLE
+diff --git a/src/audio_core/hle/filter.h b/src/audio_core/hle/filter.h
+index 3c67e6b..834406c 100644
+--- a/src/audio_core/hle/filter.h
++++ b/src/audio_core/hle/filter.h
+@@ -73,6 +73,10 @@ private:
+          */
+         std::array<s16, 2> ProcessSample(const std::array<s16, 2>& x0);
+ 
++        /// GammaOS: the whole frame with the state in registers (same results as ProcessSample
++        /// on every sample in order).
++        void ProcessFrame(StereoFrame16& frame);
++
+     private:
+         // Configuration
+         s32 a1, b0;
+@@ -101,6 +105,10 @@ private:
+          */
+         std::array<s16, 2> ProcessSample(const std::array<s16, 2>& x0);
+ 
++        /// GammaOS: the whole frame with the state in registers (same results as ProcessSample
++        /// on every sample in order).
++        void ProcessFrame(StereoFrame16& frame);
++
+     private:
+         // Configuration
+         s32 a1, a2, b0, b1, b2;
+diff --git a/src/audio_core/hle/source.cpp b/src/audio_core/hle/source.cpp
+index 730e973..b193b1e 100755
+--- a/src/audio_core/hle/source.cpp
++++ b/src/audio_core/hle/source.cpp
+@@ -9,6 +9,7 @@
+ #include "audio_core/hle/source.h"
+ #include "audio_core/interpolate.h"
+ #include "common/assert.h"
++#include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
+ #include "core/memory.h"
+ 
+@@ -35,6 +36,15 @@ void Source::MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id) {
+ 
+     const bool ramp_active = state.gain_ramp_active.at(intermediate_mix_id);
+     const std::array<float, 4>& ramp_start = state.gain_ramp_start.at(intermediate_mix_id);
++
++    // GammaOS: a mix this source does not feed (all four gains exactly zero, no ramp) adds 0 to
++    // every sample; skip the loop. persist.gammaos.azahar_nano.audio_fast=0 keeps it.
++    static const bool skip_silent =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.audio_fast");
++    if (skip_silent && !ramp_active && gains[0] == 0.0f && gains[1] == 0.0f &&
++        gains[2] == 0.0f && gains[3] == 0.0f) {
++        return;
++    }
+     constexpr float ramp_scale = 1.0f / static_cast<float>(samples_per_frame - 1);
+ 
+     for (std::size_t samplei = 0; samplei < samples_per_frame; samplei++) {
+@@ -457,7 +467,17 @@ bool Source::DequeueBuffer() {
+ 
+     // This physical address masking occurs due to how the DSP DMA hardware is configured by the
+     // firmware.
+-    const u8* const memory = memory_system->GetPhysicalPointer(buf.physical_address & 0xFFFFFFFC);
++    // GammaOS: bounded. A buffer that reaches past the physical region (seen right after a save
++    // state load: a stale queue entry while the memory is swapped) is skipped, not decoded from
++    // unmapped pages. GetPhysicalSpan reports the room left in the backing.
++    const auto [span_ptr, span_avail] =
++        memory_system->GetPhysicalSpan(buf.physical_address & 0xFFFFFFFC);
++    const u8* memory = span_ptr;
++    if (memory && span_avail < static_cast<std::size_t>(buf.length) * 4) {
++        LOG_WARNING(Audio_DSP, "source_id={} buffer_id={} length={}: buffer {:#010x} reaches past memory, skipped",
++                    source_id, buf.buffer_id, buf.length, buf.physical_address);
++        memory = nullptr;
++    }
+     if (memory) {
+         const unsigned num_channels = buf.mono_or_stereo == MonoOrStereo::Stereo ? 2 : 1;
+         switch (buf.format) {
+diff --git a/src/audio_core/interpolate.cpp b/src/audio_core/interpolate.cpp
+index 147726c..e6d9402 100644
+--- a/src/audio_core/interpolate.cpp
++++ b/src/audio_core/interpolate.cpp
+@@ -3,8 +3,10 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <algorithm>
++#include <vector>
+ #include "audio_core/interpolate.h"
+ #include "common/assert.h"
++#include "common/gammaos_tweak.h"
+ 
+ namespace AudioCore::AudioInterp {
+ 
+@@ -16,8 +18,8 @@ constexpr u64 scale_mask = scale_factor - 1;
+ /// Here we step over the input in steps of rate, until we consume all of the input.
+ /// Three adjacent samples are passed to fn each step.
+ template <typename Function>
+-static void StepOverSamples(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
+-                            std::size_t& outputi, Function fn) {
++static void StepOverSamplesDeque(State& state, StereoBuffer16& input, float rate,
++                                 StereoFrame16& output, std::size_t& outputi, Function fn) {
+     ASSERT(rate > 0);
+ 
+     if (input.empty())
+@@ -50,6 +52,71 @@ static void StepOverSamples(State& state, StereoBuffer16& input, float rate, Ste
+     input.erase(input.begin(), std::next(input.begin(), inputi + 2));
+ }
+ 
++/// GammaOS: the same walk over a contiguous copy of only the samples it can reach this call
++/// (the two history samples, then the front of the input), instead of inserting the history into
++/// the deque and indexing the deque for every sample. Same output, state and consumed input.
++template <typename Function>
++static void StepOverSamplesWindow(State& state, StereoBuffer16& input, float rate,
++                                  StereoFrame16& output, std::size_t& outputi, Function fn) {
++    ASSERT(rate > 0);
++
++    if (input.empty())
++        return;
++
++    const u64 step_size = static_cast<u64>(rate * scale_factor);
++    u64 fposition = state.fposition;
++    // Virtual sequence: xn2, xn1, then the input; the loop reads indices up to the last
++    // step's position plus two.
++    const std::size_t n = input.size() + 2;
++    const std::size_t remaining = outputi < output.size() ? output.size() - outputi : 0;
++    std::size_t need = 2;
++    if (remaining > 0) {
++        const u64 last = (fposition + static_cast<u64>(remaining - 1) * step_size) / scale_factor;
++        need = static_cast<std::size_t>(std::min<u64>(n, last + 3));
++    }
++    thread_local std::vector<std::array<s16, 2>> window;
++    if (window.size() < need) {
++        window.resize(need);
++    }
++    window[0] = state.xn2;
++    window[1] = state.xn1;
++    std::copy(input.begin(), std::next(input.begin(), need - 2), window.begin() + 2);
++
++    std::size_t inputi = 0;
++    while (outputi < output.size()) {
++        inputi = static_cast<std::size_t>(fposition / scale_factor);
++
++        if (inputi + 2 >= n) {
++            inputi = n - 2;
++            break;
++        }
++
++        u64 fraction = fposition & scale_mask;
++        output[outputi++] = fn(fraction, window[inputi], window[inputi + 1], window[inputi + 2]);
++
++        fposition += step_size;
++    }
++
++    state.xn2 = window[inputi];
++    state.xn1 = window[inputi + 1];
++    state.fposition = fposition - inputi * scale_factor;
++
++    input.erase(input.begin(), std::next(input.begin(), inputi));
++}
++
++// persist.gammaos.azahar_nano.audio_fast=0 keeps the deque walk; default Mali only.
++template <typename Function>
++static void StepOverSamples(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
++                            std::size_t& outputi, Function fn) {
++    static const bool window =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.audio_fast");
++    if (window) {
++        StepOverSamplesWindow(state, input, rate, output, outputi, fn);
++    } else {
++        StepOverSamplesDeque(state, input, rate, output, outputi, fn);
++    }
++}
++
+ void None(State& state, StereoBuffer16& input, float rate, StereoFrame16& output,
+           std::size_t& outputi) {
+     StepOverSamples(

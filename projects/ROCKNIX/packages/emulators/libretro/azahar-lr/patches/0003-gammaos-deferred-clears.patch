@@ -1,0 +1,564 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: full-surface clears folded into render pass load ops
+
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 5cd937b..399f818 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -598,6 +598,12 @@ struct Values {
+     SwitchableSetting<LayoutOption> layout_option{LayoutOption::Default, Keys::layout_option};
+     SwitchableSetting<bool> swap_screen{false, Keys::swap_screen};
+     SwitchableSetting<bool> upright_screen{false, Keys::upright_screen};
++    // GammaOS tweak: full-surface clears through a render pass with loadOp CLEAR
++    // instead of vkCmdClearColorImage (tile-based GPUs clear in on-chip memory).
++    bool gammaos_renderpass_clears = false;
++    // GammaOS tweak: deferred full-surface clears folded into the next render
++    // pass's load ops (saves a full store and reload of the target).
++    bool gammaos_fold_clears = false;
+     // GammaOS tweak: remember the guest code blocks the JIT compiled and compile
+     // them before the first frame of the next boot (and after state loads).
+     bool gammaos_jit_warmup = false;
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index e94eeb1..d770a3d 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <sys/system_properties.h>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "common/memory_detect.h"
+@@ -194,6 +195,7 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout&
+     }
+ 
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+     scheduler.Record([this, layout, frame, present_set,
+                       renderpass = main_present_window.Renderpass(),
+                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
+@@ -251,7 +253,11 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
+         clear_color.float32[2] = Settings::values.bg_blue.GetValue();
+         clear_color.float32[3] = 1.0f;
+ 
++        renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+         DrawScreens(frame, layout, flipped);
++        renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+         scheduler.Flush(frame->render_ready);
+         window.Present(frame);
+         if ((secondaryWindowEnabled && isSecondaryWindow) || (!secondaryWindowEnabled)) {
+@@ -685,6 +691,7 @@ void RendererVulkan::FillScreen(Common::Vec3<u8> color, const TextureInfo& textu
+     };
+ 
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+     scheduler.Record([image = texture.image, clear_color](vk::CommandBuffer cmdbuf) {
+         const vk::ImageSubresourceRange range = {
+             .aspectMask = vk::ImageAspectFlagBits::eColor,
+diff --git a/src/video_core/renderer_vulkan/vk_blit_helper.cpp b/src/video_core/renderer_vulkan/vk_blit_helper.cpp
+index 4ac3b6f..7f6ee7c 100644
+--- a/src/video_core/renderer_vulkan/vk_blit_helper.cpp
++++ b/src/video_core/renderer_vulkan/vk_blit_helper.cpp
+@@ -524,6 +524,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+ 
+     renderpass_cache.EndRendering();
+ 
++    renderpass_cache.FlushPendingClears();
+     scheduler.Record([this, pipeline, descriptor_set, copy, src_image = source.Image(src_type),
+                       dst_image = dest.Image(src_type)](vk::CommandBuffer cmdbuf) {
+         const std::array pre_barriers = {
+@@ -641,6 +642,7 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
+                            vk::DescriptorType::eStorageBuffer);
+ 
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+     scheduler.Record([this, descriptor_set, copy, src_image = source.Image(),
+                       extent = source.RealExtent(false)](vk::CommandBuffer cmdbuf) {
+         const vk::ImageMemoryBarrier pre_barrier = {
+diff --git a/src/video_core/renderer_vulkan/vk_render_manager.cpp b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+index 4ac6928..105d3c9 100644
+--- a/src/video_core/renderer_vulkan/vk_render_manager.cpp
++++ b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+@@ -45,7 +45,64 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer,
+     images = framebuffer->Images();
+     aspects = framebuffer->Aspects();
+     shadow_rendering = framebuffer->shadow_rendering;
+-    BeginRendering(new_pass);
++
++    RenderPass folded_pass = new_pass;
++    if (!pending_clears.empty() && !shadow_rendering) {
++        // Fold pending full-surface clears of this pass's attachments into its
++        // load ops when the pass covers the whole framebuffer.
++        const auto fb_images = framebuffer->Images();
++        const u32 fb_w = framebuffer->Width();
++        const u32 fb_h = framebuffer->Height();
++        const bool full = draw_rect.left == 0 && draw_rect.bottom == 0 &&
++                          draw_rect.GetWidth() == fb_w && draw_rect.GetHeight() == fb_h;
++        u32 mask = 0;
++        std::array<vk::ClearValue, 2> values{};
++        if (full && !(pass == new_pass)) {
++            for (u32 i = 0; i < 2; i++) {
++                if (!fb_images[i]) continue;
++                for (const auto& pc : pending_clears) {
++                    if (pc.image == fb_images[i] && pc.width == fb_w && pc.height == fb_h) {
++                        mask |= 1u << i;
++                        values[i] = pc.value;
++                    }
++                }
++            }
++        }
++        if (mask) {
++            std::erase_if(pending_clears, [&](const PendingClear& pc) {
++                return (pc.image == fb_images[0] && (mask & 1)) ||
++                       (pc.image == fb_images[1] && (mask & 2));
++            });
++            folded_pass.render_pass = GetRenderpassMasked(framebuffer->Format(VideoCore::SurfaceType::Color),
++                                                          framebuffer->Format(VideoCore::SurfaceType::DepthStencil),
++                                                          mask);
++            folded_pass.base_render_pass = new_pass.render_pass;
++            u32 n = 0;
++            if (fb_images[0]) folded_pass.folded_clears[n++] = values[0];
++            if (fb_images[1]) folded_pass.folded_clears[n++] = values[1];
++            folded_pass.folded_count = n;
++        }
++    }
++    BeginRendering(folded_pass);
++}
++
++void RenderManager::DeferClear(PendingClear&& clear) {
++    std::erase_if(pending_clears,
++                  [&](const PendingClear& pc) { return pc.image == clear.image; });
++    pending_clears.push_back(std::move(clear));
++}
++
++void RenderManager::FlushPendingClears() {
++    if (pending_clears.empty()) return;
++    auto clears = std::move(pending_clears);
++    pending_clears.clear();
++    for (auto& pc : clears) {
++        pc.record();
++    }
++}
++
++void RenderManager::DropPendingClear(vk::Image image) {
++    std::erase_if(pending_clears, [&](const PendingClear& pc) { return pc.image == image; });
+ }
+ 
+ void RenderManager::BeginRendering(const RenderPass& new_pass) {
+@@ -53,15 +110,30 @@ void RenderManager::BeginRendering(const RenderPass& new_pass) {
+         num_draws++;
+         return;
+     }
++    // A folded pass is still open: plain draws to the same framebuffer and area
++    // continue it (the clear already happened at its start).
++    if (pass.render_pass && pass.folded_count && pass.framebuffer == new_pass.framebuffer &&
++        pass.base_render_pass == new_pass.render_pass && pass.render_area == new_pass.render_area &&
++        !new_pass.do_clear && !new_pass.folded_count) {
++        num_draws++;
++        return;
++    }
+ 
+     EndRendering();
++    // Clears not folded into this pass are recorded first, in order.
++    if (!pending_clears.empty()) {
++        if (new_pass.folded_count) {
++            // keep pending ones that this pass does not use; they are separate images
++        }
++        FlushPendingClears();
++    }
+     scheduler.Record([info = new_pass](vk::CommandBuffer cmdbuf) {
+         const vk::RenderPassBeginInfo renderpass_begin_info = {
+             .renderPass = info.render_pass,
+             .framebuffer = info.framebuffer,
+             .renderArea = info.render_area,
+-            .clearValueCount = info.do_clear ? 2u : 0u,
+-            .pClearValues = info.clears.data(),
++            .clearValueCount = info.folded_count ? info.folded_count : (info.do_clear ? 2u : 0u),
++            .pClearValues = info.folded_count ? info.folded_clears.data() : info.clears.data(),
+         };
+         cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+     });
+@@ -170,14 +242,39 @@ vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
+         renderpass = (sample_count > 1)
+                          ? CreateRenderPassMSAA(color_format, depth_format, load_op,
+                                                 static_cast<vk::SampleCountFlagBits>(sample_count))
+-                         : CreateRenderPass(color_format, depth_format, load_op);
++                         : CreateRenderPass(color_format, depth_format, load_op, load_op);
+     }
+ 
+     return *renderpass;
+ }
+ 
++vk::RenderPass RenderManager::GetRenderpassMasked(VideoCore::PixelFormat color,
++                                                  VideoCore::PixelFormat depth, u32 clear_mask) {
++    std::scoped_lock lock{cache_mutex};
++    const u32 color_index =
++        color == VideoCore::PixelFormat::Invalid ? NumColorFormats : static_cast<u32>(color);
++    const u32 depth_index =
++        depth == VideoCore::PixelFormat::Invalid
++            ? NumDepthFormats
++            : (static_cast<u32>(depth - VideoCore::PixelFormat::NumColorFormat));
++    // Slots: 0 = load, 1 = clear both (the existing is_clear), 2 = clear color
++    // only, 3 = clear depth only.
++    const u32 slot = clear_mask == 3 ? 1 : (clear_mask == 1 ? 2 : (clear_mask == 2 ? 3 : 0));
++    vk::UniqueRenderPass& renderpass = cached_renderpasses[color_index][depth_index][0][slot];
++    if (!renderpass) {
++        const vk::Format color_format = instance.GetTraits(color).native;
++        const vk::Format depth_format = instance.GetTraits(depth).native;
++        const auto op = [&](u32 bit) {
++            return (clear_mask & bit) ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
++        };
++        renderpass = CreateRenderPass(color_format, depth_format, op(1), op(2));
++    }
++    return *renderpass;
++}
++
+ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Format depth,
+-                                                     vk::AttachmentLoadOp load_op) const {
++                                                     vk::AttachmentLoadOp color_load,
++                                                     vk::AttachmentLoadOp depth_load) const {
+ 
+     boost::container::static_vector<vk::AttachmentDescription, 2> attachments{};
+     bool use_color = false;
+@@ -189,7 +286,7 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
+         attachments.emplace_back(vk::AttachmentDescription{
+             .format = color,
+             .samples = vk::SampleCountFlagBits::e1,
+-            .loadOp = load_op,
++            .loadOp = color_load,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+             .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+             .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+@@ -209,9 +306,9 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
+         attachments.emplace_back(vk::AttachmentDescription{
+             .format = depth,
+             .samples = vk::SampleCountFlagBits::e1,
+-            .loadOp = load_op,
++            .loadOp = depth_load,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+-            .stencilLoadOp = load_op,
++            .stencilLoadOp = depth_load,
+             .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+             .initialLayout = vk::ImageLayout::eGeneral,
+             .finalLayout = vk::ImageLayout::eGeneral,
+diff --git a/src/video_core/renderer_vulkan/vk_render_manager.h b/src/video_core/renderer_vulkan/vk_render_manager.h
+index 8d6270d..286837d 100644
+--- a/src/video_core/renderer_vulkan/vk_render_manager.h
++++ b/src/video_core/renderer_vulkan/vk_render_manager.h
+@@ -5,7 +5,9 @@
+ #pragma once
+ 
+ #include <bit>
++#include <functional>
+ #include <mutex>
++#include <vector>
+ 
+ #include "common/math_util.h"
+ #include "video_core/renderer_vulkan/vk_common.h"
+@@ -26,6 +28,11 @@ struct RenderPass {
+     vk::Rect2D render_area;
+     std::array<vk::ClearValue, 2> clears;
+     u32 do_clear;
++    // GammaOS folded clears: per-attachment clear values (attachment order) when
++    // the pass was begun with deferred clears folded into its load ops.
++    std::array<vk::ClearValue, 2> folded_clears{};
++    u32 folded_count{};
++    vk::RenderPass base_render_pass{};   // the plain (load) render pass it stands in for
+ 
+     bool operator==(const RenderPass& other) const noexcept {
+         return std::tie(framebuffer, render_pass, render_area, do_clear) ==
+@@ -35,6 +42,17 @@ struct RenderPass {
+     }
+ };
+ 
++/// A full-surface clear waiting to be folded into the next render pass that uses
++/// the image as an attachment (or recorded on its own before anything else
++/// touches the image).
++struct PendingClear {
++    vk::Image image;
++    vk::ClearValue value;
++    u32 width;
++    u32 height;
++    std::function<void()> record;   // records the clear as its own pass
++};
++
+ class RenderManager {
+     static constexpr u32 NumColorFormats = static_cast<u32>(VideoCore::PixelFormat::NumColorFormat);
+     static constexpr u32 NumDepthFormats = static_cast<u32>(VideoCore::PixelFormat::NumDepthFormat);
+@@ -58,10 +76,22 @@ public:
+     vk::RenderPass GetRenderpass(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
+                                  bool is_clear, u8 sample_count = 1);
+ 
++    /// Same, with separate clear (1) / load (0) for color (bit 0) and depth (bit 1)
++    vk::RenderPass GetRenderpassMasked(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
++                                       u32 clear_mask);
++
++    /// GammaOS: park a full-surface clear (replaces one already pending for the image)
++    void DeferClear(PendingClear&& clear);
++    /// Records every pending clear as its own pass (call with no pass open)
++    void FlushPendingClears();
++    /// The image is being destroyed: nothing can observe it, drop its clear
++    void DropPendingClear(vk::Image image);
++
+ private:
+     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPass(vk::Format color, vk::Format depth,
+-                                          vk::AttachmentLoadOp load_op) const;
++                                          vk::AttachmentLoadOp color_load,
++                                          vk::AttachmentLoadOp depth_load) const;
+ 
+     /// Creates an MSAA renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPassMSAA(vk::Format color, vk::Format depth,
+@@ -71,8 +101,11 @@ private:
+ private:
+     const Instance& instance;
+     Scheduler& scheduler;
++    // [samples][slot]: slot 0 load, 1 clear both, 2 clear color only, 3 clear depth only
++    // (GammaOS's masked clears, 1x only).
+     vk::UniqueRenderPass cached_renderpasses[NumColorFormats + 1][NumDepthFormats + 1]
+-                                            [std::bit_width(MaxSamples)][2];
++                                            [std::bit_width(MaxSamples)][4];
++    std::vector<PendingClear> pending_clears;
+     std::mutex cache_mutex;
+     std::array<vk::Image, 4> images;
+     std::array<vk::ImageAspectFlags, 4> aspects;
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index 62c577d..e2551d6 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <sys/system_properties.h>
+ #include "video_core/renderer_vulkan/vk_texture_runtime.h"
+ 
+ #include <limits>
+@@ -20,6 +21,7 @@
+ #include "common/literals.h"
+ #include "common/microprofile.h"
+ #include "common/scope_exit.h"
++#include "common/settings.h"
+ #include "video_core/custom_textures/material.h"
+ #include "video_core/rasterizer_cache/texture_codec.h"
+ #include "video_core/rasterizer_cache/utils.h"
+@@ -251,8 +253,15 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
+     }
+ }
+ 
++// GammaOS: set by the texture runtime so a destroyed image's deferred clear is
++// dropped instead of being recorded on a dead image.
++static RenderManager* g_pending_clear_owner = nullptr;
++
+ void Handle::Destroy() {
+     const auto device = instance.GetDevice();
++    if (image && g_pending_clear_owner) {
++        g_pending_clear_owner->DropPendingClear(image);
++    }
+ 
+     // Image views
+     if (auto view = image_views[ViewType::Sample]) {
+@@ -297,9 +306,13 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
+                       vk::BufferUsageFlagBits::eTransferDst |
+                           vk::BufferUsageFlagBits::eStorageBuffer,
+                       DOWNLOAD_BUFFER_SIZE, BufferType::Download},
+-      num_swapchain_images{num_swapchain_images_} {}
++      num_swapchain_images{num_swapchain_images_} {
++    g_pending_clear_owner = &renderpass_cache;
++}
+ 
+-TextureRuntime::~TextureRuntime() = default;
++TextureRuntime::~TextureRuntime() {
++    g_pending_clear_owner = nullptr;
++}
+ 
+ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
+     StreamBuffer& buffer = upload ? upload_buffer : download_buffer;
+@@ -350,6 +363,7 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
+ 
+ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClear& clear) {
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+ 
+     const RecordParams params = {
+         .aspect = surface.Aspect(),
+@@ -361,7 +375,8 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
+     // MSAA images should always use a render-pass to clear both the MSAA texture and the regular
+     // texture at the same time
+ 
+-    if (clear.texture_rect == surface.GetScaledRect() && (surface.GetSampleCount() == 1)) {
++    if (clear.texture_rect == surface.GetScaledRect() && (surface.GetSampleCount() == 1) &&
++        !Settings::values.gammaos_renderpass_clears) {
+         scheduler.Record([params, clear](vk::CommandBuffer cmdbuf) {
+             const vk::ImageSubresourceRange range = {
+                 .aspectMask = params.aspect,
+@@ -413,12 +428,17 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
+         return true;
+     }
+ 
+-    ClearTextureWithRenderpass(surface, clear);
++    const bool full = clear.texture_rect == surface.GetScaledRect() && clear.texture_level == 0 &&
++                      clear.texture_layer == 0;
++    ClearTextureWithRenderpass(surface, clear,
++                               full && Settings::values.gammaos_renderpass_clears &&
++                                   Settings::values.gammaos_fold_clears);
+     return true;
+ }
+ 
+ void TextureRuntime::ClearTextureWithRenderpass(Surface& surface,
+-                                                const VideoCore::TextureClear& clear) {
++                                                const VideoCore::TextureClear& clear,
++                                                bool defer) {
+     const bool is_color = surface.type != VideoCore::SurfaceType::Depth &&
+                           surface.type != VideoCore::SurfaceType::DepthStencil;
+ 
+@@ -438,7 +458,7 @@ void TextureRuntime::ClearTextureWithRenderpass(Surface& surface,
+     const vk::Framebuffer framebuffer =
+         surface.Framebuffer((surface.GetSampleCount() > 1) ? Type::MultiSampled : Type::Current);
+ 
+-    scheduler.Record([params, is_color, clear, render_pass, framebuffer](vk::CommandBuffer cmdbuf) {
++    auto work = [params, is_color, clear, render_pass, framebuffer](vk::CommandBuffer cmdbuf) {
+         const vk::AccessFlags access_flag =
+             is_color ? vk::AccessFlagBits::eColorAttachmentRead |
+                            vk::AccessFlagBits::eColorAttachmentWrite
+@@ -502,12 +522,27 @@ void TextureRuntime::ClearTextureWithRenderpass(Surface& surface,
+ 
+         cmdbuf.pipelineBarrier(pipeline_flags, params.pipeline_flags,
+                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
++    };
++    // An MSAA surface clears its multisampled image: never folded into a 1x pass.
++    if (!defer || surface.GetSampleCount() > 1) {
++        scheduler.Record(std::move(work));
++        return;
++    }
++    // GammaOS: park it; the next render pass on this image folds it into its
++    // load op, anything else records it first (RenderManager).
++    renderpass_cache.DeferClear(PendingClear{
++        .image = surface.Image(),
++        .value = MakeClearValue(clear.value),
++        .width = clear.texture_rect.GetWidth(),
++        .height = clear.texture_rect.GetHeight(),
++        .record = [sched = &scheduler, work = std::move(work)]() mutable { sched->Record(work); },
+     });
+ }
+ 
+ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
+                                   std::span<const VideoCore::TextureCopy> copies) {
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+ 
+     const RecordParams params = {
+         .aspect = source.Aspect(),
+@@ -616,6 +651,7 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
+     }
+ 
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+ 
+     // Must resolve images first
+     // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
+@@ -733,6 +769,7 @@ void TextureRuntime::GenerateMipmaps(Surface& surface) {
+     }
+ 
+     renderpass_cache.EndRendering();
++    renderpass_cache.FlushPendingClears();
+ 
+     auto [width, height] = surface.RealExtent();
+     const u32 levels = surface.levels;
+@@ -834,6 +871,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
+     current = res_scale != 1 ? Type::Scaled : Type::Base;
+ 
+     runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
+     scheduler.Record([raw_images, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
+         std::array<vk::ImageMemoryBarrier, 4> barriers;
+         MakeInitBarriers(aspect, raw_images, barriers);
+@@ -893,6 +931,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
+     current = res_scale != 1 ? Type::Scaled : Type::Base;
+ 
+     runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
+     scheduler.Record([raw_images, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
+         std::array<vk::ImageMemoryBarrier, 4> barriers;
+         MakeInitBarriers(aspect, raw_images, barriers);
+@@ -909,6 +948,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
+ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
+                      const VideoCore::StagingData& staging) {
+     runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
+ 
+     const RecordParams params = {
+         .aspect = Aspect(),
+@@ -1076,6 +1116,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
+     });
+ 
+     runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
+ 
+     if (pixel_format == PixelFormat::D24S8) {
+         runtime.blit_helper.DepthToBuffer(*this, runtime.download_buffer.Handle(), download);
+@@ -1177,6 +1218,7 @@ void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
+         handles[Type::Copy].Destroy();
+ 
+         runtime.renderpass_cache.EndRendering();
++        runtime.renderpass_cache.FlushPendingClears();
+         scheduler.Record(
+             [raw_images = std::array{Image()}, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
+                 std::array<vk::ImageMemoryBarrier, 1> barriers;
+@@ -1210,6 +1252,7 @@ void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
+         // current = Type::MultiSampled;
+ 
+         runtime.renderpass_cache.EndRendering();
++        runtime.renderpass_cache.FlushPendingClears();
+         scheduler.Record([raw_images = std::array{Image(Type::MultiSampled)},
+                           aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
+             std::array<vk::ImageMemoryBarrier, 1> barriers;
+@@ -1272,6 +1315,7 @@ vk::ImageView Surface::CopyImageView() noexcept {
+     }
+ 
+     runtime.renderpass_cache.EndRendering();
++    runtime.renderpass_cache.FlushPendingClears();
+ 
+     const RecordParams params = {
+         .aspect = Aspect(),
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index 16df4d2..dded74a 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -4,6 +4,8 @@
+ 
+ #pragma once
+ 
++#include <unordered_set>
++
+ #include <span>
+ #include "video_core/rasterizer_cache/framebuffer_base.h"
+ #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
+@@ -175,7 +177,8 @@ public:
+ 
+ private:
+     /// Clears a partial texture rect using a clear rectangle
+-    void ClearTextureWithRenderpass(Surface& surface, const VideoCore::TextureClear& clear);
++    void ClearTextureWithRenderpass(Surface& surface, const VideoCore::TextureClear& clear,
++                                    bool defer = false);
+ 
+ private:
+     const Instance& instance;
+@@ -367,6 +370,14 @@ public:
+         return render_pass;
+     }
+ 
++    u32 Width() const noexcept {
++        return width;
++    }
++
++    u32 Height() const noexcept {
++        return height;
++    }
++
+     u32 Scale() const noexcept {
+         return res_scale;
+     }

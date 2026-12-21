@@ -1,0 +1,413 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: direct JIT reads of GPU-cached pages
+
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 98d1750..8fdbddd 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -419,6 +419,9 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .page_table_pointer = mcl::bit_cast<u64>(conf.page_table),
+         .page_table_address_space_bits = 32,
+         .page_table_pointer_mask_bits = conf.page_table_pointer_mask_bits,
++        .page_table_write_table_below = conf.page_table_write_table_below,
++        .inline_exclusive_address_pointer = conf.exclusive_monitor_single_thread && conf.global_monitor ? mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)) : 0,
++        .inline_exclusive_value_pointer = conf.exclusive_monitor_single_thread && conf.global_monitor ? mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)) : 0,
+         .silently_mirror_page_table = true,
+         .absolute_offset_page_table = conf.absolute_offset_page_table,
+         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+index d4fe9a9..947dbab 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -559,6 +559,9 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+         .page_table_pointer = mcl::bit_cast<u64>(conf.page_table),
+         .page_table_address_space_bits = conf.page_table_address_space_bits,
+         .page_table_pointer_mask_bits = conf.page_table_pointer_mask_bits,
++        .page_table_write_table_below = 0,
++        .inline_exclusive_address_pointer = 0,
++        .inline_exclusive_value_pointer = 0,
+         .silently_mirror_page_table = conf.silently_mirror_page_table,
+         .absolute_offset_page_table = conf.absolute_offset_page_table,
+         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+index 58ccb0e..4631451 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -126,6 +126,9 @@ struct EmitConfig {
+     u64 page_table_pointer;
+     size_t page_table_address_space_bits;
+     int page_table_pointer_mask_bits;
++    u32 page_table_write_table_below;
++    u64 inline_exclusive_address_pointer;  // 0: exclusive reads always use the callback
++    u64 inline_exclusive_value_pointer;
+     bool silently_mirror_page_table;
+     bool absolute_offset_page_table;
+     u8 detect_misaligned_access_via_page_table;
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 339e2c5..b307f4a 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -251,7 +251,7 @@ void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oa
+ // Address to read/write = [ret0 + ret1], ret0 is always Xscratch0 and ret1 is either Xaddr or Xscratch1
+ // Trashes NZCV
+ template<size_t bitsize>
+-std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback) {
++std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_write = false) {
+     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
+     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
+ 
+@@ -265,7 +265,12 @@ std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::Cod
+         code.B(NE, *fallback);
+     }
+ 
+-    code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
++    if (is_write && ctx.conf.page_table_write_table_below != 0) {
++        code.SUB(Xscratch1, Xpagetable, ctx.conf.page_table_write_table_below);
++        code.LDR(Xscratch0, Xscratch1, Xscratch0, LSL, 3);
++    } else {
++        code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
++    }
+ 
+     if (ctx.conf.page_table_pointer_mask_bits != 0) {
+         const u64 mask = u64(~u64(0)) << ctx.conf.page_table_pointer_mask_bits;
+@@ -442,6 +447,56 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
+     code.l(*end);
+ }
+ 
++// Exclusive read with the monitor updated inline (single host thread only, see
++// UserConfig::exclusive_monitor_single_thread). Pages missing from the page table, and
++// misaligned accesses, still go through the monitor callback.
++template<size_t bitsize>
++void InlinePageTableEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.PrepareForCall({}, args[1]);
++    const bool ordered = IsOrdered(args[2].GetImmediateAccType());
++
++    code.MOV(Wscratch0, 1);
++    code.STRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
++
++    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
++
++    // exclusive_addresses[processor_id] = vaddr
++    code.MOV(Xscratch0, ctx.conf.inline_exclusive_address_pointer);
++    code.MOV(Wscratch1, W1);
++    code.STR(Xscratch1, Xscratch0);
++
++    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, X1, fallback);
++    EmitMemoryLdr<bitsize>(code, 0, Xbase, Xoffset, ordered);
++
++    // exclusive_values[processor_id] = value
++    code.MOV(Xscratch0, ctx.conf.inline_exclusive_value_pointer);
++    switch (bitsize) {
++    case 8:
++        code.STRB(W0, Xscratch0);
++        break;
++    case 16:
++        code.STRH(W0, Xscratch0);
++        break;
++    case 32:
++        code.STR(W0, Xscratch0);
++        break;
++    case 64:
++        code.STR(X0, Xscratch0);
++        break;
++    }
++    code.B(*end);
++
++    code.l(*fallback);
++    EmitRelocation(code, ctx, ExclusiveReadMemoryLinkTarget(bitsize));
++    if (ordered) {
++        code.DMB(oaknut::BarrierOp::ISH);
++    }
++    code.l(*end);
++
++    ctx.reg_alloc.DefineAsRegister(inst, X0);
++}
++
+ template<size_t bitsize>
+ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+@@ -460,7 +515,7 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
+ 
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+ 
+-    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
++    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true);
+     EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+ 
+     ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+@@ -640,6 +695,12 @@ void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* ins
+ 
+ template<size_t bitsize>
+ void EmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (bitsize != 128) {
++        if (ctx.conf.inline_exclusive_address_pointer != 0 && ctx.conf.page_table_pointer != 0) {
++            InlinePageTableEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
++            return;
++        }
++    }
+     CallbackOnlyEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
+ }
+ 
+diff --git a/externals/dynarmic/src/dynarmic/interface/A32/config.h b/externals/dynarmic/src/dynarmic/interface/A32/config.h
+index c509050..a479411 100644
+--- a/externals/dynarmic/src/dynarmic/interface/A32/config.h
++++ b/externals/dynarmic/src/dynarmic/interface/A32/config.h
+@@ -168,6 +168,13 @@ struct UserConfig {
+     /// same integer and update the pointer attribute pair atomically.
+     /// If the configured value is 3, all pointers will be forcefully aligned to 8 bytes.
+     int page_table_pointer_mask_bits = 0;
++    /// When non-zero, page_table is used for reads only and writes use a second table that
++    /// starts this many bytes below it (must be a multiple of 4096 below 16 MiB). This lets
++    /// the host keep pages readable inline while their writes go through the callbacks.
++    std::uint32_t page_table_write_table_below = 0;
++    /// Set when every processor sharing global_monitor runs on one host thread. Exclusive reads
++    /// of pages in page_table are then done inline (no lock, no callback).
++    bool exclusive_monitor_single_thread = false;
+     /// Determines if we should detect memory accesses via page_table that straddle are
+     /// misaligned. Accesses that straddle page boundaries will fallback to the relevant
+     /// memory callback.
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 0152daa..c4e4e84 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -50,6 +50,7 @@ public:
+         return memory.Read32OrNullopt(vaddr);
+     }
+ 
++
+     std::uint8_t MemoryRead8(VAddr vaddr) override {
+         return memory.Read8(vaddr);
+     }
+@@ -370,7 +371,10 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     Dynarmic::A32::UserConfig config;
+     config.callbacks = cb.get();
+     if (current_page_table) {
+-        config.page_table = &current_page_table->GetPointerArray();
++        // JIT reads use the read table (direct for cached pages with no GPU-modified data),
++        // writes use the main table that sits a fixed distance below it.
++        config.page_table = &current_page_table->GetReadPointerArray();
++        config.page_table_write_table_below = Memory::PageTable::ReadTableDistance();
+     }
+     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
+     config.define_unpredictable_behaviour = true;
+@@ -396,6 +400,10 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     // Multi-process state
+     config.processor_id = GetID();
+     config.global_monitor = &exclusive_monitor.monitor;
++    // All emulated cores run on the emulation thread (System::RunLoop), so the exclusive
++    // monitor never sees concurrent access: exclusive reads can update it inline.
++    config.exclusive_monitor_single_thread = true;
++
+ 
+     return std::make_unique<Dynarmic::A32::Jit>(config);
+ }
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index c1dbbd0..0d2e78a 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -2,9 +2,15 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <algorithm>
+ #include <array>
+ #include <csignal>
+ #include <cstring>
++#include <memory>
++#include <vector>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <boost/serialization/array.hpp>
+ #include <boost/serialization/binary_object.hpp>
+ #include "audio_core/dsp_interface.h"
+@@ -45,7 +51,9 @@ constexpr u32 SIGSEGV = 11;
+ namespace Memory {
+ 
+ void PageTable::Clear() {
++    static_assert(offsetof(Pointers, read_raw) - offsetof(Pointers, raw) == ReadTableDistance());
+     pointers.raw.fill(nullptr);
++    pointers.read_raw.fill(nullptr);
+     pointers.refs.fill(MemoryRef());
+     attributes.fill(PageType::Unmapped);
+ }
+@@ -1043,6 +1051,20 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
+     }
+ }
+ 
++void MemorySystem::RasterizerMarkPageReadable(PAddr paddr, bool readable) {
++    paddr &= ~CITRA_PAGE_MASK;
++    if (paddr == 0) {
++        return;
++    }
++    for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++        const std::size_t index = vaddr >> CITRA_PAGE_BITS;
++        for (auto& page_table : impl->page_table_list) {
++            if (page_table->attributes[index] != PageType::RasterizerCachedMemory) {
++                continue;
++            }
++        }
++    }
++}
+ u8 MemorySystem::Read8(const VAddr addr) {
+     return Read<u8>(impl->current_page_table, addr);
+ }
+diff --git a/src/core/memory.h b/src/core/memory.h
+index d490734..b685389 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -73,6 +73,7 @@ struct PageTable {
+ 
+             Entry& operator=(MemoryRef value) {
+                 pointers.raw[idx] = value.GetPtr();
++                pointers.read_raw[idx] = pointers.raw[idx];
+                 pointers.refs[idx] = std::move(value);
+                 return *this;
+             }
+@@ -96,6 +97,11 @@ struct PageTable {
+ 
+     private:
+         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;
++        // GammaOS: the table JIT reads use. It matches `raw` except for rasterizer cached pages
++        // that hold no GPU-modified data: reading those needs no flush, so they keep their
++        // backing pointer here while writes (through `raw`) still take the slow path. It must
++        // directly follow `raw` (the JIT finds the write table at a fixed distance below it).
++        std::array<u8*, PAGE_TABLE_NUM_ENTRIES> read_raw;
+         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
+         friend struct PageTable;
+     };
+@@ -112,6 +118,15 @@ struct PageTable {
+         return pointers.raw;
+     }
+ 
++    std::array<u8*, PAGE_TABLE_NUM_ENTRIES>& GetReadPointerArray() {
++        return pointers.read_raw;
++    }
++
++    /// Distance in bytes from the read table down to the write (main) table.
++    static constexpr u32 ReadTableDistance() {
++        return static_cast<u32>(sizeof(Pointers::raw));
++    }
++
+     struct WatchpointPageInfo {
+         u32 watchpoint_count{};
+         MemoryRef memory;
+@@ -138,6 +153,7 @@ private:
+         ar & watchpoint_pages_map;
+         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
+             pointers.raw[i] = pointers.refs[i].GetPtr();
++            pointers.read_raw[i] = pointers.raw[i];
+         }
+     }
+     friend class boost::serialization::access;
+@@ -660,6 +676,10 @@ public:
+      */
+     void RasterizerMarkRegionCached(PAddr start, u32 size, bool cached);
+ 
++    /// GammaOS: sets whether JIT reads of a rasterizer cached page may bypass the flush (true
++    /// while no GPU-modified surface data overlaps the page).
++    void RasterizerMarkPageReadable(PAddr paddr, bool readable);
++
+     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
+     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
+ 
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 78d5fb5..30841e7 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -1511,6 +1511,7 @@ void RasterizerCache<T>::ClearAll(bool flush) {
+     // Remove the whole cache without really looking at it.
+     cached_pages -= flush_interval;
+     dirty_regions.clear();
++    std::fill(unreadable_pages.begin(), unreadable_pages.end(), u64{0});
+     page_table.clear();
+ }
+ 
+@@ -1566,6 +1567,34 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
+     // Reset dirty regions
+     if (!flushed_intervals.empty()) {
+         dirty_regions -= flushed_intervals;
++        for (const auto& interval : flushed_intervals) {
++            UpdateReadablePages(interval.lower(), interval.upper());
++        }
++    }
++}
++
++template <class T>
++void RasterizerCache<T>::UpdateReadablePages(PAddr lo, PAddr hi, bool known_dirty) {
++    if (hi <= lo) {
++        return;
++    }
++    const PAddr first = lo & ~Memory::CITRA_PAGE_MASK;
++    const u64 last = (u64{hi} + Memory::CITRA_PAGE_MASK) & ~u64{Memory::CITRA_PAGE_MASK};
++    for (u64 page = first; page < last; page += Memory::CITRA_PAGE_SIZE) {
++        const u64 index = page >> Memory::CITRA_PAGE_BITS;
++        u64& word = unreadable_pages[index >> 6];
++        const u64 bit = u64{1} << (index & 63);
++        bool readable = false;
++        if (!known_dirty) {
++            const SurfaceInterval page_interval(
++                static_cast<PAddr>(page), static_cast<PAddr>(page + Memory::CITRA_PAGE_SIZE));
++            readable = dirty_regions.find(page_interval) == dirty_regions.end();
++        }
++        if (((word & bit) == 0) == readable) {
++            continue;
++        }
++        word ^= bit;
++        memory.RasterizerMarkPageReadable(static_cast<PAddr>(page), readable);
+     }
+ }
+ 
+@@ -1635,8 +1664,10 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+ 
+     if (region_owner_id) {
+         dirty_regions.set({invalid_interval, region_owner_id});
+-    } else {
++        UpdateReadablePages(invalid_interval.lower(), invalid_interval.upper(), true);
++    } else if (dirty_regions.find(invalid_interval) != dirty_regions.end()) {
+         dirty_regions.erase(invalid_interval);
++        UpdateReadablePages(invalid_interval.lower(), invalid_interval.upper());
+     }
+ 
+     for (const SurfaceId surface_id : remove_surfaces) {
+@@ -1786,6 +1817,13 @@ void RasterizerCache<T>::UpdatePagesCachedCount(PAddr addr, u32 size, int delta)
+ 
+         if (delta > 0 && count == delta) {
+             memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, true);
++            // The memory system just made these pages readable: record that, then re-check.
++            for (u64 page = interval_start_addr; page < interval_end_addr;
++                 page += Memory::CITRA_PAGE_SIZE) {
++                const u64 index = page >> Memory::CITRA_PAGE_BITS;
++                unreadable_pages[index >> 6] &= ~(u64{1} << (index & 63));
++            }
++            UpdateReadablePages(interval_start_addr, interval_end_addr);
+         } else if (delta < 0 && count == -delta) {
+             memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, false);
+         } else {
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 6ae7358..13dea38 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -224,6 +224,11 @@ private:
+     /// Increase/decrease the number of surface in pages touching the specified region
+     void UpdatePagesCachedCount(PAddr addr, u32 size, int delta);
+ 
++    /// GammaOS: re-evaluates, for every page touching [lo, hi), whether CPU reads may skip the
++    /// flush (no dirty region overlaps the page) and tells the memory system when that changes.
++    /// `known_dirty` skips the lookup when the caller just marked the whole range dirty.
++    void UpdateReadablePages(PAddr lo, PAddr hi, bool known_dirty = false);
++
+ private:
+     /// Frames a sentenced surface is kept for recycling after the runtime is done with it.
+     static constexpr u64 RECYCLE_FRAMES = 9;
+@@ -248,6 +253,9 @@ private:
+     Common::SlotVector<Sampler> slot_samplers;
+     Common::SlotVector<Framebuffer> slot_framebuffers;
+     SurfaceMap dirty_regions;
++    /// GammaOS: one bit per physical page, set while the memory system has the page marked as
++    /// not directly readable by the JIT (see UpdateReadablePages).
++    std::vector<u64> unreadable_pages = std::vector<u64>((u64{1} << 20) / 64);
+     PageMap cached_pages;
+     u32 resolution_scale_factor;
+     u8 sample_count;

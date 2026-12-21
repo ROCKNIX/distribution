@@ -1,0 +1,211 @@
+From: TheGammaSqueeze (GammaOS), azahar-nano
+Subject: azahar-nano: inline exclusive stores, IgnoreGlobalMonitor per game
+
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 8fdbddd..64c4641 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -422,6 +422,8 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .page_table_write_table_below = conf.page_table_write_table_below,
+         .inline_exclusive_address_pointer = conf.exclusive_monitor_single_thread && conf.global_monitor ? mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)) : 0,
+         .inline_exclusive_value_pointer = conf.exclusive_monitor_single_thread && conf.global_monitor ? mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)) : 0,
++        .inline_exclusive_all_addresses = conf.exclusive_monitor_single_thread && conf.global_monitor ? mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, 0)) : 0,
++        .inline_exclusive_processor_count = conf.exclusive_monitor_single_thread && conf.global_monitor ? GetExclusiveMonitorProcessorCount(conf.global_monitor) : 0,
+         .silently_mirror_page_table = true,
+         .absolute_offset_page_table = conf.absolute_offset_page_table,
+         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+index 947dbab..971432c 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -562,6 +562,8 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+         .page_table_write_table_below = 0,
+         .inline_exclusive_address_pointer = 0,
+         .inline_exclusive_value_pointer = 0,
++        .inline_exclusive_all_addresses = 0,
++        .inline_exclusive_processor_count = 0,
+         .silently_mirror_page_table = conf.silently_mirror_page_table,
+         .absolute_offset_page_table = conf.absolute_offset_page_table,
+         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+index 4631451..6bb2765 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -129,6 +129,8 @@ struct EmitConfig {
+     u32 page_table_write_table_below;
+     u64 inline_exclusive_address_pointer;  // 0: exclusive reads always use the callback
+     u64 inline_exclusive_value_pointer;
++    u64 inline_exclusive_all_addresses;  // exclusive_addresses[0] of the monitor
++    size_t inline_exclusive_processor_count;
+     bool silently_mirror_page_table;
+     bool absolute_offset_page_table;
+     u8 detect_misaligned_access_via_page_table;
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index b307f4a..ad83482 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -497,6 +497,95 @@ void InlinePageTableEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitCon
+     ctx.reg_alloc.DefineAsRegister(inst, X0);
+ }
+ 
++// Exclusive store done inline, matching ExclusiveMonitor::DoExclusiveOperation followed by a
++// compare-and-swap of the page memory against the value the exclusive load saw (single host
++// thread only). Pages missing from the write table, and misaligned accesses, use the callback.
++template<size_t bitsize>
++void InlinePageTableEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.PrepareForCall({}, args[1], args[2]);
++    const bool ordered = IsOrdered(args[3].GetImmediateAccType());
++
++    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
++
++    if (ordered) {
++        code.DMB(oaknut::BarrierOp::ISH);
++    }
++    code.MOV(W0, 1);
++    code.LDRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
++    code.CBZ(Wscratch0, *end);
++    code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
++
++    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, X1, fallback, true);
++    code.ADD(X7, Xbase, Xoffset);
++
++    // This processor must hold the reservation for exactly this address.
++    code.MOV(X3, ctx.conf.inline_exclusive_address_pointer);
++    code.LDR(X4, X3);
++    code.CMP(X4, W1, oaknut::AddSubExt::UXTW);
++    code.B(NE, *end);
++
++    // Clear every processor's reservation of this address. With Unsafe_IgnoreGlobalMonitor
++    // (as on x64) the other processors' reservations are left alone: the local monitor state,
++    // the address check above and the value compare below still decide the store.
++    if (!ctx.conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
++        code.MOV(X3, ctx.conf.inline_exclusive_all_addresses);
++        code.MOV(X5, 0xDEAD'DEAD'DEAD'DEADull);
++        for (size_t i = 0; i < ctx.conf.inline_exclusive_processor_count; i++) {
++            oaknut::Label skip;
++            code.LDR(X4, X3, i * sizeof(u64));
++            code.CMP(X4, W1, oaknut::AddSubExt::UXTW);
++            code.B(NE, skip);
++            code.STR(X5, X3, i * sizeof(u64));
++            code.l(skip);
++        }
++    }
++
++    // Compare-and-swap against the value saved by the exclusive load.
++    code.MOV(X3, ctx.conf.inline_exclusive_value_pointer);
++    switch (bitsize) {
++    case 8:
++        code.LDRB(W4, X3);
++        code.LDRB(W6, X7);
++        code.CMP(W6, W4);
++        code.B(NE, *end);
++        code.STRB(W2, X7);
++        break;
++    case 16:
++        code.LDRH(W4, X3);
++        code.LDRH(W6, X7);
++        code.CMP(W6, W4);
++        code.B(NE, *end);
++        code.STRH(W2, X7);
++        break;
++    case 32:
++        code.LDR(W4, X3);
++        code.LDR(W6, X7);
++        code.CMP(W6, W4);
++        code.B(NE, *end);
++        code.STR(W2, X7);
++        break;
++    case 64:
++        code.LDR(X4, X3);
++        code.LDR(X6, X7);
++        code.CMP(X6, X4);
++        code.B(NE, *end);
++        code.STR(X2, X7);
++        break;
++    }
++    code.MOV(W0, 0);
++    code.B(*end);
++
++    code.l(*fallback);
++    EmitRelocation(code, ctx, ExclusiveWriteMemoryLinkTarget(bitsize));
++
++    code.l(*end);
++    if (ordered) {
++        code.DMB(oaknut::BarrierOp::ISH);
++    }
++    ctx.reg_alloc.DefineAsRegister(inst, X0);
++}
++
+ template<size_t bitsize>
+ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+@@ -717,6 +806,12 @@ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* in
+ 
+ template<size_t bitsize>
+ void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (bitsize != 128) {
++        if (ctx.conf.inline_exclusive_address_pointer != 0 && ctx.conf.page_table_pointer != 0) {
++            InlinePageTableEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
++            return;
++        }
++    }
+     CallbackOnlyEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
+ }
+ 
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index c4e4e84..87d4e4d 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -404,6 +404,35 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     // monitor never sees concurrent access: exclusive reads can update it inline.
+     config.exclusive_monitor_single_thread = true;
+ 
++    // GammaOS: every emulated core runs on this one thread, so guest code never really races
++    // another core. Unsafe_IgnoreGlobalMonitor (as on x64) leaves the other processors'
++    // reservations alone in an exclusive store; the local monitor and the value compare still
++    // decide it. Games that take and release locks constantly gain from it (Senran Kagura:
++    // a quarter of its guest code time is lock primitives).
++    // persist.gammaos.azahar_nano.jit_ignore_monitor = 1 / 0 forces it on / off for every title.
++    {
++        bool ignore_monitor = false;
++        u64 title_id = 0;
++        if (system.HasAppLoader()) {
++            system.GetAppLoader().ReadProgramId(title_id);
++        }
++        static constexpr std::array<u64, 1> ignore_monitor_titles{
++            0x00040000000F4500, // Senran Kagura Burst (Europe)
++        };
++        ignore_monitor = std::find(ignore_monitor_titles.begin(), ignore_monitor_titles.end(),
++                                   title_id) != ignore_monitor_titles.end();
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.jit_ignore_monitor", v);
++        if (v[0] == '1') {
++            ignore_monitor = true;
++        } else if (v[0] == '0') {
++            ignore_monitor = false;
++        }
++        if (ignore_monitor) {
++            config.unsafe_optimizations = true;
++            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
++        }
++    }
+ 
+     return std::make_unique<Dynarmic::A32::Jit>(config);
+ }
+diff --git a/src/core/core.h b/src/core/core.h
+index 249dd3d..23f583e 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -352,6 +352,11 @@ public:
+         return *app_loader;
+     }
+ 
++    /// GammaOS: whether a title is loaded (GetAppLoader dereferences it).
++    [[nodiscard]] bool HasAppLoader() const {
++        return app_loader != nullptr;
++    }
++
+     /// Frontend Applets
+ 
+     void RegisterMiiSelector(std::shared_ptr<Frontend::MiiSelector> mii_selector);

@@ -1,0 +1,182 @@
+From: dArkOS RG52 Mini port
+Subject: GammaOS's async_gpu_flush_lag as a core option
+
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index c5d55c5..6f40ae7 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -546,6 +546,12 @@ bool retro_load_game(const struct retro_game_info* info) {
+             }
+             return false;
+         }
++        // dArkOS: the title, for the core options whose Auto depends on it (core_settings.cpp)
++        u64 program_id{};
++        if (loader->ReadProgramId(program_id) != Loader::ResultStatus::Success) {
++            program_id = 0;
++        }
++        LibRetro::SetTitle(program_id);
+         // Stash the loader so System::Load can reuse it instead of re-opening
+         Core::System::GetInstance().RegisterAppLoaderEarly(loader);
+     }
+diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+index 37ab699..c244042 100644
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -2,6 +2,8 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <array>
++#include <cstdlib>
+ #include <boost/hana/string.hpp>
+ 
+ #include "citra_libretro/core_settings.h"
+@@ -63,6 +65,8 @@ static constexpr const char* async_shader_compilation =
+     citra_setting(BaseKeys::async_shader_compilation);
+ static constexpr const char* disable_right_eye_render =
+     citra_setting(BaseKeys::disable_right_eye_render);
++// dArkOS: GammaOS's switch persist.gammaos.azahar_nano.async_gpu_flush_lag
++static constexpr const char* gpu_flush_lag = "citra_gpu_flush_lag";
+ static constexpr const char* use_disk_shader_cache = citra_setting(BaseKeys::use_disk_shader_cache);
+ static constexpr const char* resolution_factor = citra_setting(BaseKeys::resolution_factor);
+ static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_filter);
+@@ -397,6 +401,28 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
+         },
+         config::enabled
+     },
++    {
++        config::graphics::gpu_flush_lag,
++        "GPU Flush Lag",
++        "GPU Flush Lag",
++        "How many GPU jobs may still be queued when the game flushes its cache, instead of "
++        "waiting for all of them. Faster in games that flush often; a game may then read a "
++        "picture the GPU has not finished or change data the GPU has not used yet (flicker, "
++        "garbage). Auto: 24 for the games known to need it, else Off.",
++        nullptr,
++        config::category::graphics,
++        {
++            { "auto", "Auto (known games)" },
++            { "0", "Off (wait for the GPU)" },
++            { "8", "8" },
++            { "16", "16" },
++            { "24", "24" },
++            { "32", "32" },
++            { "64", "64" },
++            { nullptr, nullptr }
++        },
++        "auto"
++    },
+     {
+         config::graphics::use_disk_shader_cache,
+         "Hardware Shader Cache",
+@@ -996,6 +1022,46 @@ static Settings::GraphicsAPI GetGraphicsAPI(const std::string& name) {
+     return LibRetro::GetPreferredRenderer();
+ }
+ 
++/// dArkOS: GammaOS switches some games need, on for them with the options at Auto. Castlevania:
++/// Lords of Shadow - Mirror of Fate flushes the CPU cache before each command list, where the GPU
++/// worker was drained (async_gpu_flush_lag lets it stay up to 24 jobs behind).
++struct TitleSwitches {
++    u64 program_id;
++    int gpu_flush_lag;
++};
++static constexpr std::array<TitleSwitches, 1> title_switches{{
++    {0x000400000009E500, 24}, // Castlevania: Lords of Shadow - Mirror of Fate
++}};
++
++/// What an option at Auto leaves: the title's value, unless the switch's environment variable
++/// (the property, patch 0101) is set; that then decides, as before there were options.
++static int AutoSwitch(const char* env, int TitleSwitches::*value) {
++    if (std::getenv(env) != nullptr) {
++        return -1;
++    }
++    for (const auto& t : title_switches) {
++        if (t.program_id == settings.program_id) {
++            return t.*value;
++        }
++    }
++    return -1;
++}
++
++static void ParseTitleSwitches() {
++    const std::string lag = LibRetro::FetchVariable(config::graphics::gpu_flush_lag, "auto");
++    Settings::values.gammaos_async_gpu_flush_lag =
++        lag == "auto" ? AutoSwitch("persist_gammaos_azahar_nano_async_gpu_flush_lag",
++                                   &TitleSwitches::gpu_flush_lag)
++                      : std::atoi(lag.c_str());
++}
++
++void SetTitle(u64 program_id) {
++    settings.program_id = program_id;
++    ParseTitleSwitches();
++    LOG_INFO(Frontend, "title {:016X}: async_gpu_flush_lag {} (-1: property)", program_id,
++             Settings::values.gammaos_async_gpu_flush_lag.load());
++}
++
+ static void ParseGraphicsOptions(void) {
+     Settings::values.graphics_api =
+         GetGraphicsAPI(LibRetro::FetchVariable(config::graphics::graphics_api, "auto"));
+@@ -1037,6 +1103,8 @@ static void ParseGraphicsOptions(void) {
+     Settings::values.gammaos_hw_scissor = true;
+     Settings::values.gammaos_jit_warmup = true;
+ 
++    ParseTitleSwitches();
++
+     Settings::values.use_disk_shader_cache =
+         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
+         config::enabled;
+diff --git a/src/citra_libretro/core_settings.h b/src/citra_libretro/core_settings.h
+index ecb695f..4d4f45f 100644
+--- a/src/citra_libretro/core_settings.h
++++ b/src/citra_libretro/core_settings.h
+@@ -33,9 +33,14 @@ struct CoreSettings {
+ 
+     float motion_sensitivity;
+ 
++    u64 program_id = 0; // dArkOS: the loaded title, for the options at Auto
++
+ } extern settings;
+ 
+ void RegisterCoreOptions(void);
+ void ParseCoreOptions(void);
+ 
++/// dArkOS: the title being loaded (0 if unknown), for the options whose Auto depends on it.
++void SetTitle(u64 program_id);
++
+ } // namespace LibRetro
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 3f2abe9..88a0f13 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -643,6 +643,10 @@ struct Values {
+     // GammaOS tweak: remember the guest code blocks the JIT compiled and compile
+     // them before the first frame of the next boot (and after state loads).
+     bool gammaos_jit_warmup = false;
++    // dArkOS: GammaOS's async_gpu_flush_lag as the libretro core's option sets it; -1 leaves it
++    // to the property (persist.gammaos.azahar_nano.async_gpu_flush_lag), as before. Read at every
++    // cache flush, so a change applies at once.
++    std::atomic<int> gammaos_async_gpu_flush_lag{-1};
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index 76d2e87..e84ce0f 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -1428,11 +1428,15 @@ Result GPU::Execute(const Service::GSP::Command& command) {
+     }
+     // persist.gammaos.azahar_nano.async_gpu_flush_lag=N: CacheFlush lets N jobs stay in flight
+     // instead of waiting for the whole queue (0 = wait for everything, the safe default).
+-    static const int flush_lag = [] {
++    static const int flush_lag_prop = [] {
+         char v[PROP_VALUE_MAX] = {};
+         __system_property_get("persist.gammaos.azahar_nano.async_gpu_flush_lag", v);
+         return v[0] ? atoi(v) : 0;
+     }();
++    // dArkOS: the core option decides when it is not at Auto (or Auto knows the title).
++    const int flush_lag_opt =
++        Settings::values.gammaos_async_gpu_flush_lag.load(std::memory_order_relaxed);
++    const int flush_lag = flush_lag_opt >= 0 ? flush_lag_opt : flush_lag_prop;
+     if (AsyncQueued() && command.id == CommandId::CacheFlush && flush_lag > 0) {
+         if (async->pending.load(std::memory_order_acquire) > flush_lag) {
+             async->WaitPendingAtMost(flush_lag);
