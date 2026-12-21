@@ -66,6 +66,8 @@ SLAYOUT=$(get_setting screen_layout "${PLATFORM}" "${GAME}")
 CSHADERS=$(get_setting cache_shaders "${PLATFORM}" "${GAME}")
 HSHADERS=$(get_setting hardware_shader "${PLATFORM}" "${GAME}")
 ASYNC_SHADER_COMPILATION=$(get_setting async_shader_compilation "${PLATFORM}" "${GAME}")
+SHADER_COMPILE_FALLBACK=$(get_setting shader_compile_fallback "${PLATFORM}" "${GAME}")
+ASYNC_GPU=$(get_setting async_gpu "${PLATFORM}" "${GAME}")
 ANTIALIASING=$(get_setting antialiasing "${PLATFORM}" "${GAME}")
 VSYNC=$(get_setting vsync "${PLATFORM}" "${GAME}")
 DISABLE_RIGHT_EYE_RENDER=$(get_setting disable_right_eye_render "${PLATFORM}" "${GAME}")
@@ -166,6 +168,20 @@ sed -i '/^async_shader_compilation\\default=/c\async_shader_compilation\\default
 case "${ASYNC_SHADER_COMPILATION}" in
   0) sed -i '/^async_shader_compilation=/c\async_shader_compilation=false' ${CONF_FILE};;
   *) sed -i '/^async_shader_compilation=/c\async_shader_compilation=true' ${CONF_FILE};;
+esac
+
+# Shader compile fallback - default to skipping the draw while its pipeline compiles
+case "${SHADER_COMPILE_FALLBACK}" in
+  1) export persist_gammaos_azahar_nano_hybrid=uber;;
+  2) export persist_gammaos_azahar_nano_hybrid=0;;
+  *) unset persist_gammaos_azahar_nano_hybrid;;
+esac
+
+# Async GPU - default to the device default (on with the Mali blob driver)
+case "${ASYNC_GPU}" in
+  1) export persist_gammaos_azahar_nano_async_gpu=3;;
+  0) export persist_gammaos_azahar_nano_async_gpu=0;;
+  *) unset persist_gammaos_azahar_nano_async_gpu;;
 esac
 
 # Screen Layout - default to Top / Bottom, swap = false
