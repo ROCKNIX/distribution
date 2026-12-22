@@ -12,6 +12,10 @@ PKG_DEPENDS_TARGET="toolchain msm-firmware-loader"
 PKG_LONGDESC="FastRPC server for the file requests of Qualcomm Hexagon DSPs"
 
 post_install() {
+  # The SM7675 ADSP crashes if the sensors PD attaches before the sound card is up
+  if [ "${DEVICE}" = "SM7675" ]; then
+    sed -i 's/^WantedBy=.*/WantedBy=sound.target/' ${INSTALL}/usr/lib/systemd/system/hexagonrpcd-adsp-sensorspd.service
+  fi
   enable_service hexagonrpcd-adsp-sensorspd.service
   enable_service hexagonrpcd-sdsp.service
 }
