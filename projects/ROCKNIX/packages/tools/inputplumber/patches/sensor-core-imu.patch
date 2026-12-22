@@ -11,26 +11,29 @@ sensor DSP awake.
 
 FastRPC discovery, the fastrpc: source config and its D-Bus interface are from
 ShadowBlip/InputPlumber#590 by giodotblue.
+
+FastRPC devices are looked up in udev's "misc" subsystem, so a node that appears after
+startup is attached too.
 ---
- Cargo.toml                                    |   2 +-
- ....shadowblip.Input.Source.FastRPCDevice.xml |  45 +++
- .../schema/composite_device_v1.json           |  17 +
- src/config/mod.rs                             |  57 +++
- src/dbus/interface/source/fastrpc.rs          |  33 ++
- src/dbus/interface/source/mod.rs              |   1 +
- src/drivers/mod.rs                            |   1 +
- src/drivers/ssc/driver.rs                     | 192 +++++++++
- src/drivers/ssc/event.rs                      |  16 +
- src/drivers/ssc/mod.rs                        |   4 +
- src/drivers/ssc/proto.rs                      | 369 ++++++++++++++++++
- src/drivers/ssc/qrtr.rs                       | 213 ++++++++++
- src/input/composite_device/mod.rs             |  20 +-
- src/input/manager.rs                          |  50 ++-
- src/input/source/fastrpc.rs                   | 112 ++++++
- src/input/source/fastrpc/ssc_imu.rs           | 160 ++++++++
- src/input/source/mod.rs                       |  14 +-
- src/udev/device.rs                            |  49 ++-
- 18 files changed, 1319 insertions(+), 36 deletions(-)
+ Cargo.toml                                         |   2 +-
+ .../org.shadowblip.Input.Source.FastRPCDevice.xml  |  45 +++
+ .../inputplumber/schema/composite_device_v1.json   |  17 +
+ src/config/mod.rs                                  |  57 ++++
+ src/dbus/interface/source/fastrpc.rs               |  33 ++
+ src/dbus/interface/source/mod.rs                   |   1 +
+ src/drivers/mod.rs                                 |   1 +
+ src/drivers/ssc/driver.rs                          | 192 +++++++++++
+ src/drivers/ssc/event.rs                           |  16 +
+ src/drivers/ssc/mod.rs                             |   4 +
+ src/drivers/ssc/proto.rs                           | 369 +++++++++++++++++++++
+ src/drivers/ssc/qrtr.rs                            | 213 ++++++++++++
+ src/input/composite_device/mod.rs                  |  20 +-
+ src/input/manager.rs                               |  65 ++--
+ src/input/source/fastrpc.rs                        | 112 +++++++
+ src/input/source/fastrpc/ssc_imu.rs                | 160 +++++++++
+ src/input/source/mod.rs                            |  14 +-
+ src/udev/device.rs                                 |  60 ++--
+ 18 files changed, 1333 insertions(+), 48 deletions(-)
  create mode 100644 bindings/dbus-xml/org.shadowblip.Input.Source.FastRPCDevice.xml
  create mode 100644 src/dbus/interface/source/fastrpc.rs
  create mode 100644 src/drivers/ssc/driver.rs
@@ -1174,10 +1177,10 @@ index 3cca2ba..481f12b 100644
                          return Err(format!(
                              "Unspported subsystem: {subsystem}, unable to add source device {}",
 diff --git a/src/input/manager.rs b/src/input/manager.rs
-index 2c55128..dde536e 100644
+index 2c55128..be9c32d 100644
 --- a/src/input/manager.rs
 +++ b/src/input/manager.rs
-@@ -27,15 +27,15 @@ use crate::config::{
+@@ -27,20 +27,20 @@ use crate::config::{
  };
  use crate::dbus::interface::{
      source::{
@@ -1196,7 +1199,24 @@ index 2c55128..dde536e 100644
      target::{TargetDevice, TargetDeviceTypeId},
  };
  use crate::udev::{
-@@ -1389,6 +1389,7 @@ impl Manager {
+     self,
+-    device::{AttributeGetter, UdevDevice},
++    device::{lookup_device, AttributeGetter, UdevDevice},
+ };
+ use crate::watcher::{self, WatchEvent};
+ use crate::{
+@@ -672,9 +672,7 @@ impl Manager {
+             self.uninitialized_udev_devices.keys().cloned().collect();
+         for (subsystem, sysname) in uninitialized {
+             let key = (subsystem.clone(), sysname.clone());
+-            let Ok(device) =
+-                ::udev::Device::from_subsystem_sysname(subsystem.clone(), sysname.clone())
+-            else {
++            let Ok(device) = lookup_device(&subsystem, &sysname) else {
+                 log::debug!("Device {subsystem}/{sysname} is no longer present, dropping from uninitialized list");
+                 self.uninitialized_udev_devices.remove(&key);
+                 continue;
+@@ -1389,6 +1387,7 @@ impl Manager {
                  "iio" => iio::get_dbus_path(sys_name),
                  "leds" => led::get_dbus_path(sys_name),
                  "tty" => tty::get_dbus_path(sys_name),
@@ -1204,7 +1224,7 @@ index 2c55128..dde536e 100644
                  _ => return Err(format!("Device subsystem not supported: {subsystem:?}").into()),
              };
              let conn = self.dbus.connection().clone();
-@@ -1416,6 +1417,10 @@ impl Manager {
+@@ -1416,6 +1415,10 @@ impl Manager {
                      let tty_iface = SourceTtyInterface::new(dev);
                      dbus.register(tty_iface);
                  }
@@ -1215,7 +1235,7 @@ index 2c55128..dde536e 100644
                  _ => (),
              }
  
-@@ -1596,6 +1601,24 @@ impl Manager {
+@@ -1596,6 +1599,24 @@ impl Manager {
                  }
              }
  
@@ -1240,7 +1260,7 @@ index 2c55128..dde536e 100644
              _ => {
                  return Err(format!("Device subsystem not supported: {subsystem:?}").into());
              }
-@@ -1723,13 +1746,11 @@ impl Manager {
+@@ -1723,13 +1744,11 @@ impl Manager {
                  WatchEvent::Create { name, base_path } => {
                      let subsystem = {
                          match base_path.as_str() {
@@ -1259,7 +1279,30 @@ index 2c55128..dde536e 100644
                              "/dev/input" => Some("input"),
  
                              _ => None,
-@@ -1836,6 +1857,15 @@ impl Manager {
+@@ -1759,10 +1778,7 @@ impl Manager {
+ 
+                         // Try to get the device from udev to check its initialization state
+                         {
+-                            let Ok(device) = ::udev::Device::from_subsystem_sysname(
+-                                subsystem.to_string(),
+-                                name.clone(),
+-                            ) else {
++                            let Ok(device) = lookup_device(subsystem, &name) else {
+                                 log::debug!(
+                                     "Unable to create UdevDevice from {base_path}/{name} to check initialization"
+                                 );
+@@ -1782,9 +1798,7 @@ impl Manager {
+                     }
+ 
+                     // Create a udev device for the device
+-                    let Ok(device) =
+-                        ::udev::Device::from_subsystem_sysname(subsystem.to_string(), name.clone())
+-                    else {
++                    let Ok(device) = lookup_device(subsystem, &name) else {
+                         log::warn!("Unable to create UdevDevice from {base_path}/{name}");
+                         continue;
+                     };
+@@ -1836,6 +1850,15 @@ impl Manager {
          let tty_devices = tty_devices.into_iter().map(|dev| dev.into()).collect();
          Manager::discover_devices(cmd_tx, tty_devices).await?;
  
@@ -1655,7 +1698,7 @@ index 5844fce..e497708 100644
              SourceDevice::Iio(device) => device.get_device_path(),
              SourceDevice::Led(device) => device.get_device_path(),
 diff --git a/src/udev/device.rs b/src/udev/device.rs
-index 719a91a..bd8aaae 100644
+index 719a91a..f6d7767 100644
 --- a/src/udev/device.rs
 +++ b/src/udev/device.rs
 @@ -1,7 +1,6 @@
@@ -1688,6 +1731,15 @@ index 719a91a..bd8aaae 100644
                  "/dev/input" => Some("input"),
  
                  _ => None,
+@@ -388,7 +384,7 @@ impl UdevDevice {
+         .to_string();
+ 
+         // Try to look up the syspath of the device
+-        let result = ::udev::Device::from_subsystem_sysname(subsystem.clone(), name.to_string());
++        let result = lookup_device(&subsystem, name);
+         let syspath = match result.as_ref() {
+             Ok(device) => device.syspath().to_string_lossy().to_string(),
+             Err(_) => "".to_string(),
 @@ -439,15 +435,21 @@ impl UdevDevice {
              Err(_) => return Default::default(),
          };
@@ -1724,7 +1776,23 @@ index 719a91a..bd8aaae 100644
              _ => "".to_string(),
          }
      }
-@@ -707,11 +712,17 @@ impl From<::udev::Device> for UdevDevice {
+@@ -700,6 +705,15 @@ impl UdevDevice {
+     }
+ }
+ 
++/// Look up a device in udev, where FastRPC devices are part of the "misc" subsystem
++pub fn lookup_device(subsystem: &str, sysname: &str) -> std::io::Result<::udev::Device> {
++    let subsystem = match subsystem {
++        "fastrpc" => "misc",
++        _ => subsystem,
++    };
++    ::udev::Device::from_subsystem_sysname(subsystem.to_string(), sysname.to_string())
++}
++
+ impl From<::udev::Device> for UdevDevice {
+     fn from(device: ::udev::Device) -> Self {
+         let devnode = device
+@@ -707,11 +721,17 @@ impl From<::udev::Device> for UdevDevice {
              .unwrap_or(Path::new(""))
              .to_string_lossy()
              .to_string();
