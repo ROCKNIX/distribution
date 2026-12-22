@@ -29,8 +29,7 @@ makeinstall_target() {
       ;;
     "SM7675")
       cp -a SM7675/* ${INSTALL}/$(get_full_firmware_dir)
-      rm -r ${INSTALL}/$(get_full_firmware_dir)/qca ${INSTALL}/$(get_full_firmware_dir)/qcom/{gen71100_gmu.bin,gen71100_sqe.fw}
-      rm ${INSTALL}/$(get_full_firmware_dir)/qcom/sm7675/anbernic/rgdds/*.{mbn,bin}
+      rm -r ${INSTALL}/$(get_full_firmware_dir)/qca ${INSTALL}/$(get_full_firmware_dir)/qcom/{gen71100_gmu.bin,gen71100_sqe.fw,sm7675}
       ;;
     "SM8550")
       cp -a SM8550/* ${INSTALL}/$(get_full_firmware_dir)
