@@ -2,8 +2,8 @@
 # Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
 
 PKG_NAME="openabl"
-PKG_VERSION="1.3"
-PKG_SHA256="f8f67da02124cd8e57a248461e119484b870469600d13fd406fcd0326fb7dcee"
+PKG_VERSION="1.4"
+PKG_SHA256="19ed2167f325a7434a4e409f758a96790b21e5dda30f6d44b0a43f54c921498c"
 PKG_SITE="https://github.com/OpenHandheldCollective/OpenABL"
 PKG_URL="https://github.com/OpenHandheldCollective/OpenABL/releases/download/v${PKG_VERSION}/openabl-v${PKG_VERSION}.tar.gz"
 PKG_LONGDESC="OpenABL: an open-source alternative boot loader for Qualcomm devices"
