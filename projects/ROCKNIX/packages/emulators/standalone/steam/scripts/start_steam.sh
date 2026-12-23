@@ -169,6 +169,10 @@ steam_arm64_binfmt_and_proton_prep() {
   echo 0 > /proc/sys/fs/binfmt_misc/box32
   echo 0 > /proc/sys/fs/binfmt_misc/box64
   rm "/storage/.local/share/Steam/compatibilitytools.d/compatibilitytool.vdf"
+  # x86 games load steamclient.so via ~/.steam/sdk64|sdk32, which the linuxarm64 client does not create.
+  mkdir -p /storage/.steam
+  ln -sfn /storage/.local/share/Steam/linux64 /storage/.steam/sdk64
+  ln -sfn /storage/.local/share/Steam/linux32 /storage/.steam/sdk32
 }
 
 steam_launch_bigpicture() {
