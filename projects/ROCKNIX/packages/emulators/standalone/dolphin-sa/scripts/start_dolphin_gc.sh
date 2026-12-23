@@ -331,9 +331,9 @@ fi
 
   # Skip EFB CPU Access
   if [ "$EFBACCESS" = "false" ]; then
-    sed -i '/EFBAccessEnable =/c\EFBAccessEnable = False' ${CONF_DIR}/${GFX_INI}
-  else
     sed -i '/EFBAccessEnable =/c\EFBAccessEnable = True' ${CONF_DIR}/${GFX_INI}
+  else
+    sed -i '/EFBAccessEnable =/c\EFBAccessEnable = False' ${CONF_DIR}/${GFX_INI}
   fi
 
   # Store EFB to texture only
