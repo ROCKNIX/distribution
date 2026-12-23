@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-2.0
+# Sourced by init in the initramfs. Tells the splash how an update is going
+# (devices/ELIZA/packages/duo-splash, update.c): one line in a plain file for
+# every step. Nothing here waits for the splash or can hold up the update.
+
+UI_FEED=/run/rocknix-splash/update
+UI_STEP=""
+
+ui_tell() { echo "$1" >>${UI_FEED}; } 2>/dev/null
+
+# init prints the reason and then counts down, so read it off the console
+ui_reason() {
+  local text="$(cat /dev/vcs 2>/dev/null)"
+  case "${text}" in
+    *"Unsupported operating system"*) echo "This is not a ROCKNIX update" ;;
+    *"not compatible with"*)          echo "This update is for another device" ;;
+    *"partition is too small"*)       echo "The system partition is too small" ;;
+    *"there is not enough"*)          echo "File damaged or storage full" ;;
+    *"is corrupt/invalid"*)           echo "The update file is damaged" ;;
+    *"md5 check failed"*)             echo "The update file is damaged" ;;
+    *"Missing (target)"*)             echo "The installed system is incomplete" ;;
+    *"Missing "*)                     echo "The update file is incomplete" ;;
+    *) [ -n "${UI_STEP}" ] && echo "Something went wrong" || echo "An earlier update did not finish" ;;
+  esac
+}
+
+ui_start() {
+  local old new secs="$3"
+  case "$1:$2" in
+    spinner:Checking*)
+      new="${2#Checking }"
+      UI_STEP=check
+      ui_tell "check ${new%%.md5*}"
+      ;;
+    percent:Updating*)
+      new="${2#Updating }"
+      new="${new%%...*}"
+      if [ "${new}" = "Kernel" ]; then
+        # /sysroot is gone by the time the system itself is written
+        old="$(get_project_version /sysroot)"
+        [ -n "${old}" ] && ui_tell "versions ${old} $(get_project_version /update)"
+      fi
+      UI_STEP="${new}"
+      ui_tell "install ${new} $4 $3"
+      ;;
+    spinner:Cleaning*)
+      [ "${UI_STEP}" = "done" ] || ui_tell "clean"
+      ;;
+    countdown:"Update complete"*)
+      UI_STEP="done"
+      ui_tell "done"
+      ;;
+    countdown:Reboot*)
+      ui_tell "fail reboot ${secs} : $(ui_reason)"
+      ;;
+    countdown:"Normal startup"*)
+      ui_tell "fail start ${secs} : $(ui_reason)"
+      ;;
+    countdown:*)
+      ui_tell "text"
+      ;;
+    spinner:*)
+      ui_tell "prepare"
+      ;;
+  esac
+} 2>/dev/null
+
+ui_stop() {
+  # The boot files and the ABL come next, without a progress meter
+  if [ "${UI_STEP}" = "System" ]; then
+    UI_STEP=boot
+    ui_tell "boot"
+  fi
+} 2>/dev/null
+
+# Keep the real functions under another name and put these in front. If that
+# does not work out, init goes on with its own, and the splash stays away.
+eval "$(sed -e 's/^StartProgress()/_StartProgress()/' -e 's/^StopProgress()/_StopProgress()/' /functions)"
+if type _StartProgress >/dev/null 2>&1 && type _StopProgress >/dev/null 2>&1; then
+  StartProgress() {
+    ui_start "$@"
+    _StartProgress "$@"
+  }
+  StopProgress() {
+    _StopProgress "$@"
+    ui_stop
+  }
+  mkdir -p ${UI_FEED%/*}
+  : >${UI_FEED}
+fi

@@ -535,6 +535,7 @@ makeinstall_target() {
       ;;
   esac
   case ${DEVICE} in
+    SM4450|SM6450|SM8250|ELIZA|SM8550|SM8650|SM8750|AMD64|SDM845)
     SM4450|SM6450|SM8250|SM8550|SM7675|SM8650|SM8750|AMD64|SDM845)
       add_emu_core gba skyemu skyemu-sa false
       ;;
@@ -567,6 +568,7 @@ makeinstall_target() {
       ;;
   esac
   case ${DEVICE} in
+    ELIZA|SM8550|SM8650|SM8750|AMD64)
     SM8550|SM7675|SM8650|SM8750|AMD64)
       add_emu_core gbah ares ares-sa false
       ;;
@@ -722,6 +724,7 @@ makeinstall_target() {
       ;;
   esac
   case ${DEVICE} in
+    ELIZA|SM8550|SM8650|SM8750|AMD64)
     SM8550|SM7675|SM8650|SM8750|AMD64)
       add_emu_core ggh ares ares-sa false
       ;;
@@ -853,6 +856,7 @@ makeinstall_target() {
       add_emu_core naomi retroarch flycast false
       add_emu_core naomi flycast flycast-sa false
       ;;
+    SM4450|SM6450|SM8250|ELIZA|SM8550|SM8650|SM8750|S922X|SDM845)
     SM4450|SM6450|SM8250|SM8550|SM7675|SM8650|SM8750|S922X|SDM845)
       add_emu_core naomi flycast flycast-sa true
       add_emu_core naomi retroarch flycast false

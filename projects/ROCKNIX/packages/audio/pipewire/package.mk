@@ -85,7 +85,7 @@ PKG_MESON_OPTS_TARGET="-Ddocs=disabled \
                        -Dlegacy-rtkit=false"
 
 case ${DEVICE} in
-  SM6115|SM8550|SM8650|SM8750)
+  SM6115|ELIZA|SM8550|SM8650|SM8750)
     PKG_PIPEWIRE_QUANTUM="960"
     PKG_PIPEWIRE_PULSE_QUANTUM="960"
     ;;

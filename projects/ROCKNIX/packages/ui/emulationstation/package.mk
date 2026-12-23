@@ -8,6 +8,11 @@ PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/ROCKNIX/emulationstation-next"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="boost toolchain SDL2 freetype curl freeimage bash rapidjson SDL2_mixer fping p7zip alsa vlc drm_tool poppler pugixml noto-sans-cjk ${OPENGLES}"
+
+# Retroid Pocket Duo: dual-screen theme, bottom-screen shelf and hooks
+if [ "${DEVICE}" = "ELIZA" ]; then
+  PKG_DEPENDS_TARGET+=" duo-theme"
+fi
 PKG_NEED_UNPACK="busybox"
 PKG_LONGDESC="Emulationstation emulator frontend"
 PKG_BUILD_FLAGS="-gold +lto"

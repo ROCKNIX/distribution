@@ -1,0 +1,98 @@
+diff -ruN a/es-core/src/Window.cpp b/es-core/src/Window.cpp
+--- a/es-core/src/Window.cpp	2026-12-21 01:23:25.908028945 +0100
++++ b/es-core/src/Window.cpp	2026-12-21 20:11:42.904149102 +0100
+@@ -1,3 +1,40 @@
++#include <cstdio>
++#include <unistd.h>
++
++// Retroid Pocket Duo dual-screen UI: while duo-shelf runs on the bottom
++// screen (/run/duo-ui/active), the top screen only slides between
++// systems and opens the main menu (Start). /run/duo-ui/menu exists
++// while any menu or popup is open, so the bottom screen pauses, and
++// /run/duo-ui/screensaver while the screensaver runs, so it goes dark.
++static bool duoUiActive()
++{
++	return access("/run/duo-ui/active", F_OK) == 0;
++}
++
++static void duoUiFlag(const char* path, bool on)
++{
++	if (on)
++	{
++		FILE* f = fopen(path, "w");
++		if (f)
++			fclose(f);
++	}
++	else
++		unlink(path);
++}
++
++static void duoUiMenuFlag(bool open)
++{
++	if (open)
++	{
++		FILE* f = fopen("/run/duo-ui/menu", "w");
++		if (f)
++			fclose(f);
++	}
++	else
++		unlink("/run/duo-ui/menu");
++}
++
+ #include "Window.h"
+ 
+ #include "components/HelpComponent.h"
+@@ -216,6 +253,18 @@
+ {
+ 	if (config == nullptr)
+ 		return;
++
++	// Duo dual-screen: on the top screen only left/right (systems) and
++	// Start (main menu) do anything; the rest belongs to the bottom screen
++	if (duoUiActive() && mGuiStack.size() <= 1 &&
++		!config->isMappedLike("left", input) &&
++		!config->isMappedLike("right", input) &&
++		!config->isMappedTo("start", input))
++	{
++		// still activity: wakes the screensaver and resets its timer
++		cancelScreenSaver();
++		return;
++	}
+ 	
+ 	if (config->getDeviceIndex() >= 0 && Settings::getInstance()->getBool("FirstJoystickOnly"))
+ 	{
+@@ -432,6 +481,16 @@
+ 
+ void Window::update(int deltaTime)
+ {
++	{
++		static int duoMenuOpen = -1;
++		int open = mGuiStack.size() > 1 ? 1 : 0;
++		if (open != duoMenuOpen)
++		{
++			duoMenuOpen = open;
++			duoUiMenuFlag(open == 1);
++		}
++	}
++
+ 	TextureResource::cleanupVRAM();
+ 
+ 	if (mLastShowCursor >= 0)
+@@ -1084,6 +1143,9 @@
+ 
+ 		mScreenSaver->startScreenSaver();
+ 		mRenderScreenSaver = true;
++
++		if (duoUiActive())
++			duoUiFlag("/run/duo-ui/screensaver", true);
+ 	}
+ }
+ 
+@@ -1097,6 +1159,7 @@
+ 	{		
+ 		mScreenSaver->stopScreenSaver();
+ 		mRenderScreenSaver = false;
++		duoUiFlag("/run/duo-ui/screensaver", false);
+ 		mScreenSaver->resetCounts();
+ 
+ 		// Tell the GUI components the screensaver has stopped
