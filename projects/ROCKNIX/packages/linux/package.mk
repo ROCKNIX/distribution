@@ -401,7 +401,7 @@ make_target() {
       CROSS_COMPILE="${TARGET_PREFIX}" \
       JOBS="${CONCURRENCY_MAKE_LEVEL}" \
       EXTRA_CFLAGS="-g -O2 -Wno-error=discarded-qualifiers" \
-        make ${PERF_BUILD_ARGS}
+        make ${PERF_BUILD_ARGS} prefix=/usr
       mkdir -p ${INSTALL}/usr/bin
         cp perf ${INSTALL}/usr/bin
     )
