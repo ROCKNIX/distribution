@@ -1098,6 +1098,23 @@ function set_azaharopts() {
     fi
 }
 
+function set_mgbaopts() {
+    log "Set up mGBA..."
+    if [ "${CORE}" = "mgba" ]
+    then
+        local MGBADIR="${RETROARCH_PATH}/config/mGBA"
+        if [ ! -d "${MGBADIR}" ]
+        then
+            mkdir -p "${MGBADIR}"
+        fi
+
+        if [ ! -f "${MGBADIR}/mGBA.cfg" ]
+        then
+            echo 'input_sensor_accelerometer_sensitivity = "-1.000000"' >"${MGBADIR}/mGBA.cfg"
+        fi
+    fi
+}
+
 function set_atari() {
     log "Set up Atari (FIXME)..."
     if [ "${CORE}" = "atari800" ]
@@ -1366,6 +1383,7 @@ set_dreamcastopts &
 wait
 set_melondsdsopts
 set_azaharopts
+set_mgbaopts
 flush_settings
 
 cleanup
