@@ -22,6 +22,7 @@ makeinstall_target() {
     "SM8550") cp -a SM8550/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM8650") cp -a SM8650/* ${INSTALL}/$(get_full_firmware_dir) ;;
     "SM8750") cp -a SM8750/* ${INSTALL}/$(get_full_firmware_dir) ;;
+    "ELIZA") cp -a ${PKG_DIR}/../../../devices/ELIZA/firmware/. ${INSTALL}/$(get_full_firmware_dir) ;;
     "RK3566") cp -a RK3566/* ${INSTALL}/$(get_full_firmware_dir) ;;
   esac
 }

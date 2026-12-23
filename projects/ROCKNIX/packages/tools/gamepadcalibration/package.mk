@@ -23,7 +23,7 @@ makeinstall_target() {
       sed -i 's|^GAMEPAD_NAME=.*|from Klib.RPocket import PARAMETERS_DIR_PATH\nGAMEPAD_NAME = "MANGMI Pocket Max Joypad" if "mangmi" in PARAMETERS_DIR_PATH else "Retroid Pocket Gamepad"|' \
         ${INSTALL}/usr/local/share/gpcal/Klib/PyxUI.py
       ;;
-    SM8550|SM8750)
+    ELIZA|SM8550|SM8750)
       sed -i 's|/sys/module/retroid/parameters|/sys/module/rsinput/parameters|g' ${INSTALL}/usr/local/share/gpcal/Klib/RPocket.py
       ;;
     SM6115)

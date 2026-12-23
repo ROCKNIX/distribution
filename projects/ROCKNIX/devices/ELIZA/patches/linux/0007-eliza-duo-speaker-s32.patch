@@ -1,0 +1,63 @@
+From: ELIZA port <eliza@rocknix.local>
+Subject: [PATCH] ASoC: qcom: Retroid Pocket Duo 32-bit speaker path
+
+Backport of Armada 1179 + 1180. The Duo AW88166 ACF firmware sets up
+32-bit slots and a 64fs bit clock. With the S16_LE backend the amps
+only see 32fs BCLK and stay stuck at SYSST 0x0011 (no PLL lock), and
+the S32_LE speaker topology (ELIZA-RetroidPocket-I2S-tplg.bin) is
+rejected at PCM open because q6apm-dai only advertises S16/S24.
+
+- sc8280xp: force S32_LE on PRIMARY_MI2S_RX for retroidpocket,rpduo
+- q6apm-dai: allow S32_LE playback
+
+---
+diff -ruN a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c	2026-12-20 20:49:49.784262572 +0100
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c	2026-12-20 20:49:49.816450383 +0100
+@@ -113,7 +113,8 @@
+ 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
++	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++				 SNDRV_PCM_FMTBIT_S32_LE),
+ 	.rates =                SNDRV_PCM_RATE_8000_192000,
+ 	.rate_min =             8000,
+ 	.rate_max =             192000,
+@@ -522,6 +523,9 @@
+ 	case SNDRV_PCM_FORMAT_S24_LE:
+ 		prtd->bits_per_sample = 24;
+ 		break;
++	case SNDRV_PCM_FORMAT_S32_LE:
++		prtd->bits_per_sample = 32;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff -ruN a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+--- a/sound/soc/qcom/sc8280xp.c	2026-12-20 20:49:49.782214308 +0100
++++ b/sound/soc/qcom/sc8280xp.c	2026-12-20 20:49:49.815984511 +0100
+@@ -3,6 +3,7 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -226,7 +227,14 @@
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+ 
+ 	rate->min = rate->max = 48000;
+-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++	if (of_machine_is_compatible("retroidpocket,rpduo") &&
++	    cpu_dai->id == PRIMARY_MI2S_RX) {
++		/* AW88166 firmware expects 32-bit slots / 64fs BCLK */
++		snd_mask_none(fmt);
++		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
++	} else {
++		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++	}
+ 	channels->min = 2;
+ 	channels->max = 2;
+ 	switch (cpu_dai->id) {

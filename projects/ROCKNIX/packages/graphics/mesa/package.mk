@@ -13,6 +13,15 @@ PKG_DEPENDS_TARGET="toolchain expat libdrm Mako:host pyyaml:host"
 PKG_LONGDESC="Mesa is a 3-D graphics library with an API."
 PKG_PATCH_DIRS+=" ${DEVICE}"
 
+if [ "${DEVICE}" = "ELIZA" ]; then
+  # Adreno 722 needs Mesa 26.3.x (has the A722 entry) plus Armada's A722 patches.
+  # The generic ROCKNIX patches were written for 26.2.4 and do not apply, so skip them.
+  PKG_VERSION="26.3.1"
+  PKG_SHA256="4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
+  PKG_URL="https://archive.mesa3d.org/mesa-${PKG_VERSION}.tar.xz"
+  PKG_SKIP_PATCHES="yes"
+fi
+
 get_graphicdrivers
 
 if listcontains "${GRAPHIC_DRIVERS}" "panfrost"; then
@@ -102,6 +111,15 @@ if [ "${VULKAN_SUPPORT}" = "yes" ]; then
 else
   PKG_MESON_OPTS_TARGET+=" -Dvulkan-drivers="
 fi
+
+post_unpack() {
+  if [ "${DEVICE}" = "ELIZA" ]; then
+    for p in ${PKG_DIR}/patches/ELIZA/*.patch; do
+      echo "Applying ELIZA mesa patch $(basename ${p})"
+      patch -d ${PKG_BUILD} -p1 < ${p} || exit 1
+    done
+  fi
+}
 
 post_makeinstall_target() {
   # While this likely breaks panfrost vulkan, it does fix vulkaninfo on libmali-vulkan
