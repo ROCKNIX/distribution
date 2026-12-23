@@ -34,6 +34,7 @@ if [ -d "$SYSTEM_ROOT/usr/share/bootloader/openabl" ]; then
   cp $SYSTEM_ROOT/usr/share/bootloader/openabl/* $BOOT_ROOT/openabl
 fi
 
+SYSTEM_ROOT="$SYSTEM_ROOT" $SYSTEM_ROOT/usr/bin/updateabl-eliza > /storage/updateabl-eliza.log 2>&1 || echo "ABL update failed"
 
 # mount $BOOT_ROOT ro
 sync

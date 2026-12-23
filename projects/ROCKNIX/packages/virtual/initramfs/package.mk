@@ -20,6 +20,11 @@ if [ "${INITRAMFS_PARTED_SUPPORT}" = yes ]; then
   PKG_DEPENDS_INIT+=" parted:init"
 fi
 
+# The Pocket Duo has a splash of its own for its two screens
+if [ "${DEVICE}" = "ELIZA" ]; then
+  PKG_DEPENDS_INIT="${PKG_DEPENDS_INIT/rocknix-splash:init/duo-splash:init}"
+fi
+
 for i in ${PKG_DEPENDS_INIT}; do
   PKG_NEED_UNPACK+=" $(get_pkg_directory ${i})"
 done
