@@ -16,8 +16,7 @@ PKG_BUILD_FLAGS=" +lto"
 pre_configure_target() {
 case "${DEVICE}" in
   RK3588)
-    # BSP name?, probably can be removed when moving to mainline
-    HEAP_NAME=cma
+    HEAP_NAME=system-uncached
     ;;
   S922X)
     HEAP_NAME=linux,cma
