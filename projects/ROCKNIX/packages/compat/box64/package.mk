@@ -41,7 +41,7 @@ case ${DEVICE} in
   SDM845)
     PKG_CMAKE_OPTS_TARGET+=" -DSD845=On"
     ;;
-  SM8550)
+  ELIZA|SM8550)
     PKG_CMAKE_OPTS_TARGET+=" -DSD8G2=On"
     ;;
 esac

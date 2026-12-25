@@ -10,9 +10,13 @@ PKG_LONGDESC="OpenABL: an open-source alternative boot loader for Qualcomm devic
 PKG_TOOLCHAIN="manual"
 
 makeinstall_target() {
-  mkdir -p ${INSTALL}/usr/share/bootloader/openabl
-    cp -a ${PKG_BUILD}/${DEVICE}/abl_signed-${DEVICE}.elf ${INSTALL}/usr/share/bootloader/openabl/abl_signed-${DEVICE}.elf
-    cp -a ${PKG_DIR}/sources/{backup_abl.sh,flash_abl.sh.template,restore_backup_abl.sh} ${INSTALL}/usr/share/bootloader/openabl
-    mv ${INSTALL}/usr/share/bootloader/openabl/flash_abl.sh.template ${INSTALL}/usr/share/bootloader/openabl/flash_abl.sh
-    sed -i "s/%DEVICE%/${DEVICE}/g" ${INSTALL}/usr/share/bootloader/openabl/flash_abl.sh
+  ABL_SRC="${DEVICE}"
+  [ "${DEVICE}" = "ELIZA" ] && ABL_SRC="Q7790"
+  DST=${INSTALL}/usr/share/bootloader/openabl
+  mkdir -p ${DST}
+  cp -a ${PKG_BUILD}/${ABL_SRC}/abl_signed-${ABL_SRC}.elf ${DST}/abl_signed-${DEVICE}.elf
+  (cd ${DST} && sha256sum abl_signed-${DEVICE}.elf > abl_signed-${DEVICE}.elf.sha256)
+  cp -a ${PKG_DIR}/sources/{backup_abl.sh,flash_abl.sh.template,restore_backup_abl.sh} ${DST}
+  mv ${DST}/flash_abl.sh.template ${DST}/flash_abl.sh
+  sed -i "s/%DEVICE%/${DEVICE}/g" ${DST}/flash_abl.sh
 }

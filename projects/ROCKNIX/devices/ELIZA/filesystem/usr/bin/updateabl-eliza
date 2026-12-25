@@ -1,0 +1,94 @@
+#!/bin/sh
+# ABL update for Retroid Pocket Duo (ELIZA)
+# usage: updateabl-eliza [check|flash]
+
+MODE="${1:-flash}"
+BASE="${SYSTEM_ROOT}/usr/share/bootloader/openabl"
+ELF="${BASE}/abl_signed-ELIZA.elf"
+BKROOT="${ABL_BACKUP_ROOT:-/storage/.openabl-backup}"
+
+die() { echo "ABL: $*"; exit 1; }
+
+[ -f "${ELF}" ] || die "no ABL file in image"
+[ -f "${ELF}.sha256" ] || die "no checksum file"
+SUM="$(sha256sum "${ELF}" | awk '{print $1}')"
+WANT="$(awk '{print $1}' "${ELF}.sha256")"
+[ "${SUM}" = "${WANT}" ] || die "checksum mismatch, not flashing"
+
+for L in abl_a abl_b; do
+  N="$(blkid -t PARTLABEL=${L} -o device | wc -l)"
+  [ "${N}" = "1" ] || die "${L}: expected 1 partition, found ${N}"
+done
+ABL_A="$(blkid -t PARTLABEL=abl_a -o device)"
+ABL_B="$(blkid -t PARTLABEL=abl_b -o device)"
+[ -b "${ABL_A}" ] || die "abl_a not a block device"
+[ -b "${ABL_B}" ] || die "abl_b not a block device"
+[ "${ABL_A}" != "${ABL_B}" ] || die "abl_a and abl_b are the same"
+
+SS="$(cat /sys/class/block/${ABL_A##*/}/queue/logical_block_size 2>/dev/null)"
+[ -n "${SS}" ] || SS=4096
+ELF_SIZE="$(stat -c%s "${ELF}")"
+COUNT=$(( (ELF_SIZE + SS - 1) / SS ))
+
+for D in "${ABL_A}" "${ABL_B}"; do
+  PS=$(( $(cat /sys/class/block/${D##*/}/size) * 512 ))
+  [ "${PS}" -ge "${ELF_SIZE}" ] || die "${D} is too small"
+done
+
+slot_sum() {
+  dd if="$1" bs="${SS}" count="${COUNT}" status=none \
+    | head -c "${ELF_SIZE}" | sha256sum | awk '{print $1}'
+}
+
+SA="$(slot_sum "${ABL_A}")"
+SB="$(slot_sum "${ABL_B}")"
+
+if [ "${MODE}" = "check" ]; then
+  echo "abl_a: ${ABL_A}"
+  echo "abl_b: ${ABL_B}"
+  echo "sector size: ${SS}, file size: ${ELF_SIZE}"
+  [ "${SA}" = "${SUM}" ] && echo "abl_a: same as image" || echo "abl_a: differs"
+  [ "${SB}" = "${SUM}" ] && echo "abl_b: same as image" || echo "abl_b: differs"
+  exit 0
+fi
+
+FLAG="${ABL_FLAG:-/storage/.allow-abl-flash}"
+if [ ! -f "${FLAG}" ]; then
+  echo "ABL: flashing is off, create ${FLAG} to allow it"
+  [ "${SA}" = "${SUM}" ] && echo "abl_a: same as image" || echo "abl_a: differs"
+  [ "${SB}" = "${SUM}" ] && echo "abl_b: same as image" || echo "abl_b: differs"
+  exit 0
+fi
+
+if [ "${SA}" = "${SUM}" ] && [ "${SB}" = "${SUM}" ]; then
+  echo "ABL already up to date"
+  exit 0
+fi
+
+BK="${BKROOT}/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "${BK}" || die "cannot create backup folder"
+dd if="${ABL_A}" of="${BK}/abl_a.img" bs="${SS}" status=none || die "backup a failed"
+dd if="${ABL_B}" of="${BK}/abl_b.img" bs="${SS}" status=none || die "backup b failed"
+sync
+for N in a b; do
+  eval "DEV=\${ABL_$(echo ${N} | tr a-z A-Z)}"
+  X="$(sha256sum "${BK}/abl_${N}.img" | awk '{print $1}')"
+  Y="$(sha256sum "${DEV}" | awk '{print $1}')"
+  [ "${X}" = "${Y}" ] || die "backup of abl_${N} does not match, not flashing"
+done
+echo "ABL backup saved in ${BK}"
+
+for N in a b; do
+  eval "DEV=\${ABL_$(echo ${N} | tr a-z A-Z)}"
+  echo "Flashing abl_${N}"
+  dd if="${ELF}" of="${DEV}" bs="${SS}" conv=fsync,notrunc status=none
+  sync
+  if [ "$(slot_sum "${DEV}")" != "${SUM}" ]; then
+    echo "ABL: abl_${N} did not verify, restoring backup"
+    dd if="${BK}/abl_${N}.img" of="${DEV}" bs="${SS}" conv=fsync,notrunc status=none
+    sync
+    exit 1
+  fi
+done
+echo "ABL update done and verified"
+exit 0

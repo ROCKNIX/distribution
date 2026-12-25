@@ -83,6 +83,10 @@ SM6450:
 	PROJECT=ROCKNIX DEVICE=SM6450 ARCH=arm ./scripts/build_distro
 	PROJECT=ROCKNIX DEVICE=SM6450 ARCH=aarch64 ./scripts/build_distro
 
+ELIZA:
+	unset DEVICE_ROOT
+	PROJECT=ROCKNIX DEVICE=ELIZA ARCH=aarch64 ./scripts/build_distro
+
 SM6115:
 	unset DEVICE_ROOT
 	PROJECT=ROCKNIX DEVICE=SM6115 ARCH=arm ./scripts/build_distro
