@@ -158,6 +158,18 @@ install_steam_runtime_arm64() {
       die "Could not locate libva target inside runtime."
   fi
   ln -sf "${target}" "${STEAM}/lib/aarch64-linux-gnu/libva.so.2" || die "Failed to symlink libva."
+
+  for lib in libbrotlidec.so.1 libbrotlicommon.so.1; do
+    target=""
+    for f in "${STEAM}"/steam-runtime-steamrt-arm64/steamrt3c_platform_*/files/lib/aarch64-linux-gnu/${lib}.*; do
+      [ -f "$f" ] || continue
+      target="$f"
+    done
+    if [ ! -f "$target" ]; then
+        die "Could not locate ${lib} target inside runtime."
+    fi
+    ln -sf "${target}" "${STEAM}/lib/aarch64-linux-gnu/${lib}" || die "Failed to symlink ${lib}."
+  done
 }
 
 install_steam_client_arm64() {
