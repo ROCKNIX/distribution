@@ -15,11 +15,8 @@ pre_configure_target() {
                          -Dglycin=disabled \
                          -Dothers=enabled \
                          -Dlegacy_xpm=enabled \
-                         -Dtests=false"
-
-  if [ "${DISPLAYSERVER}" != "x11" ]; then
-    PKG_MESON_OPTS_TARGET+=" -Dbuiltin_loaders=all"
-  fi
+                         -Dtests=false \
+                         -Dbuiltin_loaders=all"
 
   export TARGET_LDFLAGS="-L${SYSROOT_PREFIX}/usr/lib -lz"
 }
