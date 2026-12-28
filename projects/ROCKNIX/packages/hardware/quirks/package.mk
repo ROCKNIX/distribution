@@ -30,4 +30,5 @@ post_install() {
   then
     enable_service duolite-bottom-screen.service
   fi
+  enable_service cornerstone-key.service
 }

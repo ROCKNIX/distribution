@@ -15,8 +15,8 @@ PKG_MAKE_OPTS_TARGET="WAYLAND_SCANNER=${TOOLCHAIN}/bin/wayland-scanner"
 makeinstall_target() {
   mkdir -p ${INSTALL}/usr/bin
     cp ${PKG_BUILD}/cornerstone ${PKG_BUILD}/scripts/cornerstone-helper ${INSTALL}/usr/bin
-    cp ${PKG_DIR}/scripts/start_cornerstone.sh ${INSTALL}/usr/bin
-    chmod 0755 ${INSTALL}/usr/bin/cornerstone-helper ${INSTALL}/usr/bin/start_cornerstone.sh
+    cp ${PKG_DIR}/scripts/start_cornerstone.sh ${PKG_DIR}/scripts/cornerstone-overlay-cleanup ${INSTALL}/usr/bin
+    chmod 0755 ${INSTALL}/usr/bin/cornerstone-helper ${INSTALL}/usr/bin/start_cornerstone.sh ${INSTALL}/usr/bin/cornerstone-overlay-cleanup
 
   mkdir -p ${INSTALL}/usr/share/cornerstone
     cp ${PKG_BUILD}/scripts/cornerstone-overlay.lua ${INSTALL}/usr/share/cornerstone/overlay.lua
