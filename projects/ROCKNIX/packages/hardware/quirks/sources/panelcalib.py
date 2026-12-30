@@ -21,6 +21,7 @@ import sys
 from typing import List, Optional, Tuple
 
 LUT_SIZE = 1024
+XYZ_SCALE = 1000
 
 # BT.709 primaries and D65 white as KWin defines them (Colorimetry::BT709).
 PRIMARIES_XY = ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06))
@@ -129,12 +130,14 @@ def s15f16(v: float) -> bytes:
     return struct.pack(">i", round(v * 65536.0))
 
 
-def u16f16(v: float) -> bytes:
-    return struct.pack(">I", round(v * 65536.0))
-
-
 def xyz_tag(xyz) -> bytes:
     return b"XYZ \0\0\0\0" + b"".join(s15f16(c) for c in xyz)
+
+
+def scaled_xyz_tag(xyz) -> bytes:
+    # KWin only uses the chromaticity of these tags. Unscaled, s15Fixed16 rounding
+    # misses its sRGB tolerance and it color converts every pixel on the GPU.
+    return xyz_tag([c * XYZ_SCALE for c in xyz])
 
 
 def desc_tag(text: str) -> bytes:
@@ -145,11 +148,6 @@ def desc_tag(text: str) -> bytes:
 
 def text_tag(text: str) -> bytes:
     return b"text\0\0\0\0" + text.encode("ascii") + b"\0"
-
-
-def chrm_tag() -> bytes:
-    # phosphor/colorant type 1 = ITU-R BT.709
-    return b"chrm\0\0\0\0" + struct.pack(">HH", 3, 1) + b"".join(u16f16(x) + u16f16(y) for x, y in PRIMARIES_XY)
 
 
 def gamma_tag(gamma: float) -> bytes:
@@ -169,11 +167,10 @@ def build_profile(ramps: List[List[int]]) -> bytes:
     tags = [
         (b"desc", desc_tag("ROCKNIX panel calibration")),
         (b"cprt", text_tag("No copyright, use freely")),
-        (b"wtpt", xyz_tag(xy_to_xyz(*WHITE_XY))),
-        (b"chrm", chrm_tag()),
-        (b"rXYZ", xyz_tag(r)),
-        (b"gXYZ", xyz_tag(g)),
-        (b"bXYZ", xyz_tag(b)),
+        (b"wtpt", scaled_xyz_tag(xy_to_xyz(*WHITE_XY))),
+        (b"rXYZ", scaled_xyz_tag(r)),
+        (b"gXYZ", scaled_xyz_tag(g)),
+        (b"bXYZ", scaled_xyz_tag(b)),
         (b"rTRC", trc),
         (b"gTRC", trc),
         (b"bTRC", trc),
