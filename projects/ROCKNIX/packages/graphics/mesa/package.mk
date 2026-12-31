@@ -13,7 +13,7 @@ PKG_DEPENDS_TARGET="toolchain expat libdrm Mako:host pyyaml:host"
 PKG_LONGDESC="Mesa is a 3-D graphics library with an API."
 PKG_PATCH_DIRS+=" ${DEVICE}"
 
-if [ "${DEVICE}" = "ELIZA" ]; then
+if [ "${DEVICE}" = "Q7790" ]; then
   # Adreno 722 needs Mesa 26.3.x (has the A722 entry) plus Armada's A722 patches.
   # The generic ROCKNIX patches were written for 26.2.4 and do not apply, so skip them.
   PKG_VERSION="26.3.1"
@@ -113,9 +113,9 @@ else
 fi
 
 post_unpack() {
-  if [ "${DEVICE}" = "ELIZA" ]; then
-    for p in ${PKG_DIR}/patches/ELIZA/*.patch; do
-      echo "Applying ELIZA mesa patch $(basename ${p})"
+  if [ "${DEVICE}" = "Q7790" ]; then
+    for p in ${PKG_DIR}/patches/Q7790/*.patch; do
+      echo "Applying Q7790 mesa patch $(basename ${p})"
       patch -d ${PKG_BUILD} -p1 < ${p} || exit 1
     done
   fi
