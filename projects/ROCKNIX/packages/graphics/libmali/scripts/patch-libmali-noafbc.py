@@ -6,7 +6,8 @@ Mali-G31 is configured without AFBC (Allwinner H616/H700: GPU register
 AFBC_FEATURES = 0x00010001). The blob assumes every G31 supports AFBC and
 places render targets in AFBC layout, which makes fragment jobs fault with
 DATA_INVALID_FAULT. Also stops the blob unmapping Wayland windows on EGL
-surface teardown (see the last entries).
+surface teardown, and gives 64-bit programs a 4 GB JIT address zone instead
+of 1 GB (see the entries).
 
 Each patch entry is (file offset, expected original words, replacement words).
 The script refuses to modify anything unless the input matches a known blob
@@ -47,8 +48,23 @@ BLOBS = {
         # Mesa does not do this; drop the attach and commit.
         (0x45B4E8, (0x9401B082,), (NOP,)),
         (0x45B4F4, (0x9401B07F,), (NOP,)),
+        # JIT address zone: 1 GB -> 4 GB. Context setup asks for a 1 GB JIT zone
+        # (KBASE_IOCTL_MEM_JIT_INIT va_pages, "mov w5, #0x40000000; lsr w5, w5, w1",
+        # w1 = page shift). mali_kbase r54p2 creates exactly that, carved from
+        # SAME_VA; Rockchip's g29p1 kernel driver makes it 4 GB for the same request.
+        # Heavy Vulkan scenes reserve more than 1 GB of JIT address space (a large
+        # game port turning the camera: 1104-1184 MB, ~30-45 MB of it backed), and
+        # every allocation that no longer fits fails with "Failed to map memory on
+        # GPU" in the kernel log (~150-350/s) and stalls. 4 GB matches the g29p1
+        # layout: SAME_VA 3840 MB + JIT 4096 MB + EXEC_VA 256 MB.
+        # "mov w5, #0x40000000" -> "mov x5, #0x100000000"; "lsr w5, w5, w1" -> "lsr x5, x5, x1"
+        # (32-bit programs are unaffected: in compat mode the kernel ignores the
+        # size and JIT uses the existing 4 GB CUSTOM_VA zone.)
+        (0x4C1E68, (0x52A80005,), (0xD2C00025,)),
+        (0x4C1E70, (0x1AC124A5,), (0x9AC124A5,)),
     ],
-    # armhf libmali-bifrost-g31-g29p1.so after patchelf: the same five patches
+    # armhf libmali-bifrost-g31-g29p1.so after patchelf: the same first five patches
+    # (the JIT zone entry is 64-bit only)
     "82e89b347b59c75005d3b206367564032eb50c0386f3963dee09ba09a31ae289": [
         # "cmp r0, #0x36; bls" -> "movs r0, #0; bx lr"
         (0x1249BA0, (0xD90C2836,), (0x47702000,)),
