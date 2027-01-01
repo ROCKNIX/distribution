@@ -183,6 +183,24 @@ steam_arm64_binfmt_and_proton_prep() {
   ln -sfn /storage/.local/share/Steam/linux32 /storage/.steam/sdk32
 }
 
+steam_drm_held() {
+  local p
+  for p in /proc/[0-9]*; do
+    ls -l "$p/fd" 2>/dev/null | grep -q '/dev/dri/card' && return 0
+  done
+  return 1
+}
+
+# Wait until nothing holds the DRM device before essway (and so KWin) starts,
+# otherwise KWin gets EACCES on DRM master and runs with no outputs.
+steam_wait_for_drm_release() {
+  local i=0
+  while steam_drm_held && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+
 steam_launch_bigpicture() {
   local game_uri=""
   local force_orientation="normal"
@@ -267,6 +285,7 @@ steam_launch_bigpicture() {
     rm -f "${steam_exit_code_file}"
     steam_touch_calibration_end
     trap - EXIT
+    steam_wait_for_drm_release
     systemctl start essway
     exit 0
   else
@@ -278,6 +297,7 @@ steam_launch_bigpicture() {
       FEX /usr/bin/steam -nobigpicture -noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles -noshaders ${game_uri:+"$game_uri"}
     steam_touch_calibration_end
     trap - EXIT
+    steam_wait_for_drm_release
     systemctl start essway
     exit 0
   fi
