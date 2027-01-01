@@ -1,0 +1,125 @@
+diff --git a/sound/soc/codecs/es8326.c b/sound/soc/codecs/es8326.c
+index b6eadc2e9..5fdce6cd7 100644
+--- a/sound/soc/codecs/es8326.c
++++ b/sound/soc/codecs/es8326.c
+@@ -12,6 +12,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/irq.h>
+ #include <linux/module.h>
++#include <linux/regulator/consumer.h>
+ #include <sound/jack.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -21,6 +22,8 @@
+ 
+ struct es8326_priv {
+ 	struct clk *mclk;
++	struct regulator_bulk_data supplies[2];
++	bool supplies_enabled;
+ 	struct i2c_client *i2c;
+ 	struct regmap *regmap;
+ 	struct snd_soc_component *component;
+@@ -1285,6 +1288,19 @@ static int es8326_i2c_probe(struct i2c_client *i2c)
+ 	if (!es8326)
+ 		return -ENOMEM;
+ 
++	/* optional: boards without them keep the rails on by other means */
++	es8326->supplies[0].supply = "vdd";
++	es8326->supplies[1].supply = "vddio";
++	ret = devm_regulator_bulk_get(&i2c->dev, ARRAY_SIZE(es8326->supplies),
++				      es8326->supplies);
++	if (!ret)
++		ret = regulator_bulk_enable(ARRAY_SIZE(es8326->supplies),
++					    es8326->supplies);
++	if (ret)
++		dev_warn(&i2c->dev, "supplies not enabled: %d\n", ret);
++	else
++		es8326->supplies_enabled = true;
++
+ 	i2c_set_clientdata(i2c, es8326);
+ 	es8326->i2c = i2c;
+ 	mutex_init(&es8326->lock);
+@@ -1354,7 +1370,13 @@ static void es8326_i2c_shutdown(struct i2c_client *i2c)
+ 
+ static void es8326_i2c_remove(struct i2c_client *i2c)
+ {
++	struct es8326_priv *es8326 = i2c_get_clientdata(i2c);
++
+ 	es8326_i2c_shutdown(i2c);
++
++	if (es8326->supplies_enabled)
++		regulator_bulk_disable(ARRAY_SIZE(es8326->supplies),
++				       es8326->supplies);
+ }
+ 
+ static const struct i2c_device_id es8326_i2c_id[] = {
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index a8e83eb60..4a3ad2ccb 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -1918,8 +1918,8 @@ static const struct snd_soc_dapm_route tx_audio_map_v9_2[] = {
+ 	{"TX SMIC MUX0", "SWR_MIC7", "TX SWR_INPUT7"},
+ 	{"TX SMIC MUX0", "SWR_MIC8", "TX SWR_INPUT8"},
+ 	{"TX SMIC MUX0", "SWR_MIC9", "TX SWR_INPUT9"},
+-	{"TX SMIC MUX0", "SWR_MIC10", "TX SWR_INPUT11"},
+-	{"TX SMIC MUX0", "SWR_MIC11", "TX SWR_INPUT10"},
++	{"TX SMIC MUX0", "SWR_MIC10", "TX SWR_INPUT10"},
++	{"TX SMIC MUX0", "SWR_MIC11", "TX SWR_INPUT11"},
+ 
+ 	{"TX DEC1 MUX", "SWR_MIC", "TX SMIC MUX1"},
+ 	{"TX SMIC MUX1", NULL, "TX_SWR_CLK"},
+diff --git a/sound/soc/qcom/common.c b/sound/soc/qcom/common.c
+index d9f256d51..c445a5fd0 100644
+--- a/sound/soc/qcom/common.c
++++ b/sound/soc/qcom/common.c
+@@ -370,6 +370,8 @@ int qcom_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
+ 	}
+ 
+ 	switch (cpu_dai->id) {
++	case QUATERNARY_MI2S_RX:
++	case QUATERNARY_MI2S_TX:
+ 	case LPI_MI2S_RX_0:
+ 	case TX_CODEC_DMA_TX_0:
+ 	case TX_CODEC_DMA_TX_1:
+diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+index e204fd59e..56a6b8ded 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -265,6 +265,20 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
+ 		dev_err(dai->dev, "Failed to prepare Graph %d\n", rc);
+ 		goto err;
+ 	}
++
++	/*
++	 * aw88166 checks its PLL against BCLK at DAPM PRE_PMU, before the
++	 * PCM trigger; start the port here so BCLK is up in time. The
++	 * trigger's !is_port_started guard then no-ops. Playback only.
++	 */
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		rc = q6apm_graph_start(dai_data->graph[dai->id]);
++		if (rc < 0) {
++			dev_err(dai->dev, "Failed to start APM port %d\n", dai->id);
++			goto err;
++		}
++		dai_data->is_port_started[dai->id] = true;
++	}
+ 	return 0;
+ err:
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 4d48e1012..f1b4b8b3f 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -443,6 +443,12 @@ static const struct qcom_snd_soc_common eliza_priv_data = {
+ 	.dapm_widgets = sc8280xp_dapm_widgets,
+ 	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+ 	.wcd_jack = true,
++	.mi2s_mclk_enable = true,
++	.mi2s_bclk_enable = true,
++	.codec_sysclk_set = true,
++	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
++			 SND_SOC_DAIFMT_NB_NF |
++			 SND_SOC_DAIFMT_I2S,
+ };
+ 
+ static const struct qcom_snd_soc_common hawi_priv_data = {
