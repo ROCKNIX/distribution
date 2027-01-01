@@ -75,16 +75,6 @@ makeinstall_target() {
   # brcm pcie firmware is only needed by x86_64
   [ "${TARGET_ARCH}" != "x86_64" ] && rm -fr ${FW_TARGET_DIR}/brcm/*-pcie.*
 
-  # Sm8250 devices need slpi firmware set to the correct dir
-  if [ ${DEVICE} = "SM8250" ]; then
-   mv ${FW_TARGET_DIR}/qcom/sm8250/Thundercomm/RB5/* ${FW_TARGET_DIR}/qcom/sm8250/
-  fi
-
-  # SDM845 devices need wlan firmware set to the correct dir
-  if [ ${DEVICE} = "SDM845" ]; then
-   cp -Lv ${FW_TARGET_DIR}/ath10k/WCN3990/hw1.0/wlanmdsp.mbn ${FW_TARGET_DIR}/qcom/sdm845/
-  fi
-
   # Cleanup - which may be project or device specific
   find_file_path scripts/cleanup.sh && ${FOUND_PATH} ${FW_TARGET_DIR} || true
 }

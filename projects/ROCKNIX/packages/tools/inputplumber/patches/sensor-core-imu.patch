@@ -1,0 +1,1820 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sunshineinabox <aqemail@gmail.com>
+Date: Sat, 19 Dec 2026 11:25:42 -0800
+Subject: [PATCH] feat(SSC): Qualcomm Sensor Core accelerometer and gyroscope,
+ streamed only while unfiltered
+
+Add a FastRPC source that reads the Sensor Core's accelerometer and gyroscope over a
+native QRTR client, rotated by the source's mount_matrix or the panel's device-tree
+rotation. It streams only while either is unfiltered, since an open stream keeps the
+sensor DSP awake.
+
+FastRPC discovery, the fastrpc: source config and its D-Bus interface are from
+ShadowBlip/InputPlumber#590 by giodotblue.
+
+FastRPC devices are looked up in udev's "misc" subsystem, so a node that appears after
+startup is attached too.
+---
+ Cargo.toml                                         |   2 +-
+ .../org.shadowblip.Input.Source.FastRPCDevice.xml  |  45 +++
+ .../inputplumber/schema/composite_device_v1.json   |  17 +
+ src/config/mod.rs                                  |  57 ++++
+ src/dbus/interface/source/fastrpc.rs               |  33 ++
+ src/dbus/interface/source/mod.rs                   |   1 +
+ src/drivers/mod.rs                                 |   1 +
+ src/drivers/ssc/driver.rs                          | 192 +++++++++++
+ src/drivers/ssc/event.rs                           |  16 +
+ src/drivers/ssc/mod.rs                             |   4 +
+ src/drivers/ssc/proto.rs                           | 369 +++++++++++++++++++++
+ src/drivers/ssc/qrtr.rs                            | 213 ++++++++++++
+ src/input/composite_device/mod.rs                  |  20 +-
+ src/input/manager.rs                               |  65 ++--
+ src/input/source/fastrpc.rs                        | 112 +++++++
+ src/input/source/fastrpc/ssc_imu.rs                | 160 +++++++++
+ src/input/source/mod.rs                            |  14 +-
+ src/udev/device.rs                                 |  60 ++--
+ 18 files changed, 1333 insertions(+), 48 deletions(-)
+ create mode 100644 bindings/dbus-xml/org.shadowblip.Input.Source.FastRPCDevice.xml
+ create mode 100644 src/dbus/interface/source/fastrpc.rs
+ create mode 100644 src/drivers/ssc/driver.rs
+ create mode 100644 src/drivers/ssc/event.rs
+ create mode 100644 src/drivers/ssc/mod.rs
+ create mode 100644 src/drivers/ssc/proto.rs
+ create mode 100644 src/drivers/ssc/qrtr.rs
+ create mode 100644 src/input/source/fastrpc.rs
+ create mode 100644 src/input/source/fastrpc/ssc_imu.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 9e41931..af38e59 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -128,7 +128,7 @@ log = { version = "0.4.29", features = [
+   "release_max_level_debug",
+ ] }
+ mio = { version = "1.1.1", features = ["os-poll", "os-ext", "net"] }
+-nix = { version = "0.30.1", features = ["fs"] }
++nix = { version = "0.30.1", features = ["fs", "poll"] }
+ packed_struct = "0.10.1"
+ procfs = "0.18.0"
+ ratatui = "0.30.0"
+diff --git a/bindings/dbus-xml/org.shadowblip.Input.Source.FastRPCDevice.xml b/bindings/dbus-xml/org.shadowblip.Input.Source.FastRPCDevice.xml
+new file mode 100644
+index 0000000..fb5546a
+--- /dev/null
++++ b/bindings/dbus-xml/org.shadowblip.Input.Source.FastRPCDevice.xml
+@@ -0,0 +1,45 @@
++
++<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
++ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
++<node>
++  <interface name="org.freedesktop.DBus.Properties">
++    <method name="Get">
++      <arg name="interface_name" type="s" direction="in"/>
++      <arg name="property_name" type="s" direction="in"/>
++      <arg type="v" direction="out"/>
++    </method>
++    <method name="Set">
++      <arg name="interface_name" type="s" direction="in"/>
++      <arg name="property_name" type="s" direction="in"/>
++      <arg name="value" type="v" direction="in"/>
++    </method>
++    <method name="GetAll">
++      <arg name="interface_name" type="s" direction="in"/>
++      <arg type="a{sv}" direction="out"/>
++    </method>
++    <signal name="PropertiesChanged">
++      <arg name="interface_name" type="s"/>
++      <arg name="changed_properties" type="a{sv}"/>
++      <arg name="invalidated_properties" type="as"/>
++    </signal>
++  </interface>
++  <interface name="org.freedesktop.DBus.Introspectable">
++    <method name="Introspect">
++      <arg type="s" direction="out"/>
++    </method>
++  </interface>
++  <interface name="org.freedesktop.DBus.Peer">
++    <method name="Ping">
++    </method>
++    <method name="GetMachineId">
++      <arg type="s" direction="out"/>
++    </method>
++  </interface>
++  <interface name="org.shadowblip.Input.Source.FastRPCDevice">
++    <!--
++     Returns the human readable name of the device (e.g. XBox 360 Pad)
++     -->
++    <property name="Id" type="s" access="read"/>
++  </interface>
++</node>
++
+diff --git a/rootfs/usr/share/inputplumber/schema/composite_device_v1.json b/rootfs/usr/share/inputplumber/schema/composite_device_v1.json
+index 461be3d..0659cb2 100644
+--- a/rootfs/usr/share/inputplumber/schema/composite_device_v1.json
++++ b/rootfs/usr/share/inputplumber/schema/composite_device_v1.json
+@@ -199,6 +199,9 @@
+         "evdev": {
+           "$ref": "#/definitions/Evdev"
+         },
++        "fastrpc": {
++          "$ref": "#/definitions/FastRPC"
++        },
+         "hidraw": {
+           "$ref": "#/definitions/Hidraw"
+         },
+@@ -396,6 +399,20 @@
+       "required": [],
+       "title": "Evdev"
+     },
++    "FastRPC": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "id": {
++          "description": "Name of the FastRPC device: /dev/fastrpc*",
++          "type": "string"
++        },
++        "name": {
++          "type": "string"
++        }
++      },
++      "title": "FastRPC"
++    },
+     "Hidraw": {
+       "type": "object",
+       "additionalProperties": false,
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 4a8477d..0734cf8 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -235,6 +235,9 @@ pub struct SourceDevice {
+     /// Devices that match the given evdev properties will be captured by InputPlumber
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub evdev: Option<Evdev>,
++    /// Devices that match the given fastrpc properties will be captured by InputPlumber
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub fastrpc: Option<FastRpc>,
+     /// Devices that match the given hidraw properties will be captured by InputPlumber
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub hidraw: Option<Hidraw>,
+@@ -422,6 +425,15 @@ pub struct IIO {
+     pub mount_matrix: Option<MountMatrix>,
+ }
+ 
++#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
++#[serde(rename_all = "snake_case")]
++pub struct FastRpc {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub id: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub name: Option<String>,
++}
++
+ #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+ #[serde(rename_all = "snake_case")]
+ #[allow(clippy::upper_case_acronyms)]
+@@ -459,6 +471,16 @@ pub struct MountMatrix {
+     pub z: [f64; 3],
+ }
+ 
++impl Default for MountMatrix {
++    fn default() -> Self {
++        MountMatrix {
++            x: [1.0, 0.0, 0.0],
++            y: [0.0, 1.0, 0.0],
++            z: [0.0, 0.0, 1.0],
++        }
++    }
++}
++
+ #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+ #[serde(rename_all = "snake_case")]
+ pub struct EventsConfig {
+@@ -598,6 +620,12 @@ impl CompositeDeviceConfig {
+                     return Some(config.clone());
+                 }
+             }
++            "fastrpc" => {
++                let fastrpc_config = config.fastrpc.as_ref()?;
++                if self.has_matching_fastrpc(udevice, fastrpc_config) {
++                    return Some(config.clone());
++                }
++            }
+             _ => (),
+         }
+ 
+@@ -860,6 +888,35 @@ impl CompositeDeviceConfig {
+         true
+     }
+ 
++    /// Returns true if a given FastRPC device is within a list of fastrpc configs.
++    pub fn has_matching_fastrpc(&self, device: &UdevDevice, fastrpc_config: &FastRpc) -> bool {
++        log::trace!(
++            "Checking FastRPC config: {:?} against {:?}",
++            fastrpc_config,
++            device
++        );
++
++        if let Some(id) = fastrpc_config.id.as_ref() {
++            let dsyspath = device.syspath();
++            log::trace!("Checking id: {id} against {dsyspath}");
++            if !glob_match(id.as_str(), dsyspath.as_str()) {
++                return false;
++            }
++        }
++
++        if let Some(name) = fastrpc_config.name.as_ref() {
++            // FastRPC devices don't seem to have a name (or it's empty)
++            // The sysname works fine
++            let dname = device.sysname();
++            log::trace!("Checking sysname: {name} against {dname}");
++            if !glob_match(name.as_str(), dname.as_str()) {
++                return false;
++            }
++        }
++
++        true
++    }
++
+     /// Returns true if a given evdev device is within a list of evdev configs.
+     pub fn has_matching_evdev(&self, device: &UdevDevice, evdev_config: &Evdev) -> bool {
+         //TODO: Check if the evdev has no proterties defined, that would always match.
+diff --git a/src/dbus/interface/source/fastrpc.rs b/src/dbus/interface/source/fastrpc.rs
+new file mode 100644
+index 0000000..de1df5f
+--- /dev/null
++++ b/src/dbus/interface/source/fastrpc.rs
+@@ -0,0 +1,33 @@
++use crate::{
++    dbus::{interface::Unregisterable, polkit::check_polkit},
++    udev::device::UdevDevice,
++};
++use zbus::{fdo, message::Header, Connection};
++use zbus_macros::interface;
++
++/// DBusInterface exposing information about a FastRPC device
++pub struct SourceFastRpcInterface {
++    device: UdevDevice,
++}
++
++impl SourceFastRpcInterface {
++    pub fn new(device: UdevDevice) -> SourceFastRpcInterface {
++        SourceFastRpcInterface { device }
++    }
++}
++
++#[interface(name = "org.shadowblip.Input.Source.FastRPCDevice")]
++impl SourceFastRpcInterface {
++    /// Returns the human readable name of the device (e.g. XBox 360 Pad)
++    #[zbus(property)]
++    async fn id(
++        &self,
++        #[zbus(connection)] conn: &Connection,
++        #[zbus(header)] hdr: Option<Header<'_>>,
++    ) -> fdo::Result<String> {
++        check_polkit(conn, hdr, "org.shadowblip.Input.Source.FastRPCDevice.Id").await?;
++        Ok(self.device.sysname())
++    }
++}
++
++impl Unregisterable for SourceFastRpcInterface {}
+diff --git a/src/dbus/interface/source/mod.rs b/src/dbus/interface/source/mod.rs
+index e384dbd..952cb61 100644
+--- a/src/dbus/interface/source/mod.rs
++++ b/src/dbus/interface/source/mod.rs
+@@ -1,4 +1,5 @@
+ pub mod evdev;
++pub mod fastrpc;
+ pub mod hidraw;
+ pub mod iio_imu;
+ pub mod led;
+diff --git a/src/drivers/mod.rs b/src/drivers/mod.rs
+index 5b845bc..7e6533e 100644
+--- a/src/drivers/mod.rs
++++ b/src/drivers/mod.rs
+@@ -11,6 +11,7 @@ pub mod opineo;
+ pub mod oxp_hid;
+ pub mod oxp_tty;
+ pub mod rog_ally;
++pub mod ssc;
+ pub mod steam_deck;
+ pub mod ultimate_2;
+ pub mod unified_gamepad;
+diff --git a/src/drivers/ssc/driver.rs b/src/drivers/ssc/driver.rs
+new file mode 100644
+index 0000000..6f4f3db
+--- /dev/null
++++ b/src/drivers/ssc/driver.rs
+@@ -0,0 +1,192 @@
++//! The Sensor Core (SSC) accelerometer and gyroscope, streamed only while asked for.
++//!
++//! An open stream keeps the sensor DSP awake, so both sensors are disabled as soon as they
++//! are filtered again or the driver is dropped.
++use std::{
++    error::Error,
++    time::{Duration, Instant},
++};
++
++use crate::config::MountMatrix;
++
++use super::{
++    event::{AxisData, Event},
++    proto::{self, Reply, Suid},
++    qrtr::QrtrSocket,
++};
++
++/// The Sensor Core's QMI service (sns_client_api_v01).
++const SSC_SERVICE: u32 = 400;
++/// The rate both sensors are asked for.
++const SAMPLE_RATE_HZ: f32 = 100.0;
++const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
++
++pub struct Driver {
++    sock: QrtrSocket,
++    /// (node, port) of the Sensor Core while streaming.
++    server: Option<(u32, u32)>,
++    accel: Option<Suid>,
++    gyro: Option<Suid>,
++    streaming: bool,
++    mount_matrix: MountMatrix,
++    txn: u16,
++    buf: Vec<u8>,
++}
++
++impl Driver {
++    pub fn new(mount_matrix: Option<MountMatrix>) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        Ok(Self {
++            sock: QrtrSocket::new()?,
++            server: None,
++            accel: None,
++            gyro: None,
++            streaming: false,
++            mount_matrix: mount_matrix.unwrap_or_default(),
++            txn: 0,
++            buf: vec![0u8; 65536],
++        })
++    }
++
++    /// Stream (true) or stop (false); an unreachable Sensor Core leaves it stopped.
++    pub fn set_streaming(&mut self, on: bool) {
++        if on == self.streaming {
++            return;
++        }
++        if on {
++            match self.start() {
++                Ok(()) => log::info!("SSC: streaming accel and gyro at {SAMPLE_RATE_HZ} Hz"),
++                Err(e) => {
++                    log::warn!("SSC: motion sensors unavailable: {e}");
++                    self.stop();
++                }
++            }
++        } else {
++            self.stop();
++            log::info!("SSC: accel and gyro stopped");
++        }
++    }
++
++    fn next_txn(&mut self) -> u16 {
++        self.txn = self.txn.wrapping_add(1).max(1);
++        self.txn
++    }
++
++    fn send(&mut self, msg: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
++        let (node, port) = self.server.ok_or("no Sensor Core server")?;
++        self.sock.send_to(node, port, msg)?;
++        Ok(())
++    }
++
++    fn start(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
++        // A restarted sensor DSP comes back on another port with new SUIDs
++        let server = QrtrSocket::lookup(SSC_SERVICE, LOOKUP_TIMEOUT)?
++            .ok_or("the Sensor Core service is not registered")?;
++        if self.server != Some(server) {
++            self.accel = None;
++            self.gyro = None;
++        }
++        self.server = Some(server);
++        if self.accel.is_none() {
++            self.accel = Some(self.resolve("accel")?);
++        }
++        if self.gyro.is_none() {
++            self.gyro = Some(self.resolve("gyro")?);
++        }
++        for suid in [self.accel, self.gyro].into_iter().flatten() {
++            let txn = self.next_txn();
++            self.send(&proto::config_request(txn, suid, SAMPLE_RATE_HZ))?;
++        }
++        self.streaming = true;
++        Ok(())
++    }
++
++    fn stop(&mut self) {
++        if self.server.is_some() {
++            for suid in [self.accel, self.gyro].into_iter().flatten() {
++                let txn = self.next_txn();
++                if let Err(e) = self.send(&proto::disable_request(txn, suid)) {
++                    log::debug!("SSC: disable request failed: {e}");
++                }
++            }
++        }
++        self.streaming = false;
++    }
++
++    /// The SUID of the default sensor of `data_type`.
++    fn resolve(&mut self, data_type: &str) -> Result<Suid, Box<dyn Error + Send + Sync>> {
++        let txn = self.next_txn();
++        self.send(&proto::suid_request(txn, data_type))?;
++        let deadline = Instant::now() + LOOKUP_TIMEOUT;
++        let mut buf = vec![0u8; 65536];
++        let found = loop {
++            let Some((len, _, _)) = self.sock.recv_until(&mut buf, deadline)? else {
++                break None;
++            };
++            if let Reply::Report { events, .. } = proto::parse_reply(&buf[..len]) {
++                let suid = events
++                    .iter()
++                    .filter(|(id, _)| *id == proto::MSGID_SUID_EVENT)
++                    .filter_map(|(_, p)| proto::parse_suid_event(p))
++                    .find(|(dt, suids)| dt == data_type && !suids.is_empty())
++                    .map(|(_, suids)| suids[0]);
++                if suid.is_some() {
++                    break suid;
++                }
++            }
++        };
++        found.ok_or_else(|| format!("no {data_type} sensor").into())
++    }
++
++    /// Read every queued sample without blocking.
++    pub fn poll(&mut self) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
++        let mut out = Vec::new();
++        while let Some((len, _, _)) = self.sock.try_recv(&mut self.buf)? {
++            match proto::parse_reply(&self.buf[..len]) {
++                Reply::Response { result, error } if result != 0 => {
++                    log::warn!("SSC: request failed (result {result}, error {error})");
++                }
++                Reply::Report { suid, events } if self.streaming => {
++                    let accel = Some(suid) == self.accel;
++                    if !accel && Some(suid) != self.gyro {
++                        continue;
++                    }
++                    for (id, payload) in events {
++                        if id != proto::MSGID_STD_SENSOR_EVENT {
++                            continue;
++                        }
++                        let v = proto::parse_sensor_event(payload);
++                        if v.len() < 3 {
++                            continue;
++                        }
++                        let data = self.rotate(v[0] as f64, v[1] as f64, v[2] as f64);
++                        out.push(if accel {
++                            Event::Accelerometer(data)
++                        } else {
++                            Event::Gyro(data)
++                        });
++                    }
++                }
++                _ => {}
++            }
++        }
++        Ok(out)
++    }
++
++    /// Rotate a sample by the mount matrix, whose rows are the output axes.
++    fn rotate(&self, x: f64, y: f64, z: f64) -> AxisData {
++        let m = &self.mount_matrix;
++        AxisData {
++            x: m.x[0] * x + m.x[1] * y + m.x[2] * z,
++            y: m.y[0] * x + m.y[1] * y + m.y[2] * z,
++            z: m.z[0] * x + m.z[1] * y + m.z[2] * z,
++        }
++    }
++}
++
++impl Drop for Driver {
++    fn drop(&mut self) {
++        if self.streaming {
++            self.stop();
++        }
++    }
++}
+diff --git a/src/drivers/ssc/event.rs b/src/drivers/ssc/event.rs
+new file mode 100644
+index 0000000..be01422
+--- /dev/null
++++ b/src/drivers/ssc/event.rs
+@@ -0,0 +1,16 @@
++/// Events the Sensor Core's accelerometer and gyroscope produce, after the mount matrix.
++#[derive(Clone, Debug)]
++pub enum Event {
++    /// Acceleration in m/s², gravity included.
++    Accelerometer(AxisData),
++    /// Angular velocity in rad/s.
++    Gyro(AxisData),
++}
++
++/// One three-axis sample.
++#[derive(Clone, Debug, Default)]
++pub struct AxisData {
++    pub x: f64,
++    pub y: f64,
++    pub z: f64,
++}
+diff --git a/src/drivers/ssc/mod.rs b/src/drivers/ssc/mod.rs
+new file mode 100644
+index 0000000..2d92c06
+--- /dev/null
++++ b/src/drivers/ssc/mod.rs
+@@ -0,0 +1,4 @@
++pub mod driver;
++pub mod event;
++pub mod proto;
++pub mod qrtr;
+diff --git a/src/drivers/ssc/proto.rs b/src/drivers/ssc/proto.rs
+new file mode 100644
+index 0000000..459146d
+--- /dev/null
++++ b/src/drivers/ssc/proto.rs
+@@ -0,0 +1,369 @@
++//! The Sensor Core's client protocol: QMI service 400 (sns_client_api_v01) over QRTR, carrying
++//! protobuf messages (Qualcomm's sns_client.proto, sns_std.proto, sns_std_sensor.proto and
++//! sns_suid.proto, as published in qualcomm/sensinghub). Only the handful of fields this driver
++//! uses are encoded or decoded here.
++
++/// A Sensor Unique ID.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Suid {
++    pub low: u64,
++    pub high: u64,
++}
++
++/// The SUID of the SUID lookup sensor, which every Sensor Core answers on.
++pub const SUID_LOOKUP: Suid = Suid {
++    low: 0xabab_abab_abab_abab,
++    high: 0xabab_abab_abab_abab,
++};
++
++// sns_client_request_msg.msg_id / sns_client_event_msg.event.msg_id values
++pub const MSGID_DISABLE: u32 = 10; // SNS_CLIENT_MSGID_SNS_CLIENT_DISABLE_REQ
++pub const MSGID_SUID_REQ: u32 = 512; // SNS_SUID_MSGID_SNS_SUID_REQ
++pub const MSGID_STD_SENSOR_CONFIG: u32 = 513; // SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_CONFIG
++pub const MSGID_SUID_EVENT: u32 = 768; // SNS_SUID_MSGID_SNS_SUID_EVENT
++pub const MSGID_STD_SENSOR_EVENT: u32 = 1025; // SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_EVENT
++
++// QMI message ids of sns_client_api_v01
++const QMI_SNS_CLIENT_REQ: u16 = 0x20;
++const QMI_SNS_CLIENT_REPORT_IND: u16 = 0x21;
++const QMI_SNS_CLIENT_JUMBO_REPORT_IND: u16 = 0x22;
++const QMI_TYPE_REQUEST: u8 = 0x00;
++const QMI_TYPE_RESPONSE: u8 = 0x02;
++const QMI_TYPE_INDICATION: u8 = 0x04;
++
++fn varint(mut v: u64, out: &mut Vec<u8>) {
++    loop {
++        let b = (v & 0x7f) as u8;
++        v >>= 7;
++        if v == 0 {
++            out.push(b);
++            return;
++        }
++        out.push(b | 0x80);
++    }
++}
++
++fn key(field: u32, wire: u8, out: &mut Vec<u8>) {
++    varint(((field as u64) << 3) | wire as u64, out);
++}
++
++fn pb_varint(field: u32, v: u64, out: &mut Vec<u8>) {
++    key(field, 0, out);
++    varint(v, out);
++}
++
++fn pb_fixed32(field: u32, v: u32, out: &mut Vec<u8>) {
++    key(field, 5, out);
++    out.extend_from_slice(&v.to_le_bytes());
++}
++
++fn pb_fixed64(field: u32, v: u64, out: &mut Vec<u8>) {
++    key(field, 1, out);
++    out.extend_from_slice(&v.to_le_bytes());
++}
++
++fn pb_bytes(field: u32, b: &[u8], out: &mut Vec<u8>) {
++    key(field, 2, out);
++    varint(b.len() as u64, out);
++    out.extend_from_slice(b);
++}
++
++#[derive(Debug, Clone, Copy)]
++#[allow(dead_code)] // every wire type is decoded; not every one is read
++pub enum Value<'a> {
++    Varint(u64),
++    Fixed64([u8; 8]),
++    Bytes(&'a [u8]),
++    Fixed32([u8; 4]),
++}
++
++fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
++    let mut v = 0u64;
++    let mut shift = 0;
++    loop {
++        let b = *buf.get(*i)?;
++        *i += 1;
++        v |= ((b & 0x7f) as u64) << shift;
++        if b & 0x80 == 0 {
++            return Some(v);
++        }
++        shift += 7;
++        if shift > 63 {
++            return None;
++        }
++    }
++}
++
++/// Decode one protobuf message into (field, value) pairs; None on malformed input.
++pub fn decode(buf: &[u8]) -> Option<Vec<(u32, Value<'_>)>> {
++    let mut out = Vec::new();
++    let mut i = 0;
++    while i < buf.len() {
++        let k = read_varint(buf, &mut i)?;
++        let field = (k >> 3) as u32;
++        let value = match k & 7 {
++            0 => Value::Varint(read_varint(buf, &mut i)?),
++            1 => {
++                let v = buf.get(i..i + 8)?.try_into().ok()?;
++                i += 8;
++                Value::Fixed64(v)
++            }
++            2 => {
++                let n = read_varint(buf, &mut i)? as usize;
++                let v = buf.get(i..i.checked_add(n)?)?;
++                i += n;
++                Value::Bytes(v)
++            }
++            5 => {
++                let v = buf.get(i..i + 4)?.try_into().ok()?;
++                i += 4;
++                Value::Fixed32(v)
++            }
++            _ => return None,
++        };
++        out.push((field, value));
++    }
++    Some(out)
++}
++
++fn parse_suid(buf: &[u8]) -> Option<Suid> {
++    let mut low = None;
++    let mut high = None;
++    for (field, value) in decode(buf)? {
++        match (field, value) {
++            (1, Value::Fixed64(v)) => low = Some(u64::from_le_bytes(v)),
++            (2, Value::Fixed64(v)) => high = Some(u64::from_le_bytes(v)),
++            _ => {}
++        }
++    }
++    Some(Suid {
++        low: low?,
++        high: high?,
++    })
++}
++
++/// A sns_client_request_msg for `suid`, delivered to the applications processor. `wakeup`
++/// false asks the Sensor Core not to wake a suspended processor for these events.
++fn client_request(suid: Suid, msg_id: u32, payload: Option<&[u8]>, wakeup: bool) -> Vec<u8> {
++    let mut suid_msg = Vec::new();
++    pb_fixed64(1, suid.low, &mut suid_msg);
++    pb_fixed64(2, suid.high, &mut suid_msg);
++    let mut susp = Vec::new();
++    pb_varint(1, 1, &mut susp); // client_proc_type: SNS_STD_CLIENT_PROCESSOR_APSS
++    pb_varint(2, if wakeup { 0 } else { 1 }, &mut susp); // delivery_type: (NO_)WAKEUP
++    let mut std_req = Vec::new();
++    if let Some(payload) = payload {
++        pb_bytes(2, payload, &mut std_req);
++    }
++    let mut out = Vec::new();
++    pb_bytes(1, &suid_msg, &mut out);
++    pb_fixed32(2, msg_id, &mut out);
++    pb_bytes(3, &susp, &mut out);
++    pb_bytes(4, &std_req, &mut out);
++    out
++}
++
++/// Wrap a sns_client_request_msg in a QMI SNS_CLIENT_REQ with the given transaction id.
++fn qmi_request(txn: u16, pb: &[u8]) -> Vec<u8> {
++    let mut tlv = Vec::with_capacity(pb.len() + 5);
++    tlv.push(0x01);
++    tlv.extend_from_slice(&((pb.len() + 2) as u16).to_le_bytes());
++    tlv.extend_from_slice(&(pb.len() as u16).to_le_bytes());
++    tlv.extend_from_slice(pb);
++    let mut out = Vec::with_capacity(tlv.len() + 7);
++    out.push(QMI_TYPE_REQUEST);
++    out.extend_from_slice(&txn.to_le_bytes());
++    out.extend_from_slice(&QMI_SNS_CLIENT_REQ.to_le_bytes());
++    out.extend_from_slice(&(tlv.len() as u16).to_le_bytes());
++    out.extend_from_slice(&tlv);
++    out
++}
++
++/// Ask the SUID sensor for the default sensor of `data_type` ("accel", "gyro").
++pub fn suid_request(txn: u16, data_type: &str) -> Vec<u8> {
++    let mut req = Vec::new();
++    pb_bytes(1, data_type.as_bytes(), &mut req); // data_type
++    pb_varint(3, 1, &mut req); // default_only
++    qmi_request(txn, &client_request(SUID_LOOKUP, MSGID_SUID_REQ, Some(&req), false))
++}
++
++/// Start streaming `suid` at `rate_hz`, without waking a suspended processor.
++pub fn config_request(txn: u16, suid: Suid, rate_hz: f32) -> Vec<u8> {
++    let mut cfg = Vec::new();
++    key(1, 5, &mut cfg); // sns_std_sensor_config.sample_rate (float)
++    cfg.extend_from_slice(&rate_hz.to_le_bytes());
++    qmi_request(
++        txn,
++        &client_request(suid, MSGID_STD_SENSOR_CONFIG, Some(&cfg), false),
++    )
++}
++
++/// Stop every request this client made to `suid`.
++pub fn disable_request(txn: u16, suid: Suid) -> Vec<u8> {
++    qmi_request(txn, &client_request(suid, MSGID_DISABLE, None, false))
++}
++
++/// What one datagram from the Sensor Core carried.
++#[derive(Debug)]
++pub enum Reply<'a> {
++    /// A request's QMI result and error codes (0, 0 on success).
++    Response { result: u16, error: u16 },
++    /// A report: the SUID it is from and its events as (msg_id, payload).
++    Report {
++        suid: Suid,
++        events: Vec<(u32, &'a [u8])>,
++    },
++    Other,
++}
++
++pub fn parse_reply(data: &[u8]) -> Reply<'_> {
++    if data.len() < 7 {
++        return Reply::Other;
++    }
++    let kind = data[0];
++    let msg_id = u16::from_le_bytes([data[3], data[4]]);
++    let mut tlvs: Vec<(u8, &[u8])> = Vec::new();
++    let mut i = 7;
++    while i + 3 <= data.len() {
++        let t = data[i];
++        let n = u16::from_le_bytes([data[i + 1], data[i + 2]]) as usize;
++        let Some(v) = data.get(i + 3..i + 3 + n) else {
++            break;
++        };
++        tlvs.push((t, v));
++        i += 3 + n;
++    }
++    let tlv = |t: u8| tlvs.iter().find(|(k, _)| *k == t).map(|(_, v)| *v);
++
++    if kind == QMI_TYPE_RESPONSE && msg_id == QMI_SNS_CLIENT_REQ {
++        let Some(res) = tlv(0x02).filter(|r| r.len() >= 4) else {
++            return Reply::Other;
++        };
++        return Reply::Response {
++            result: u16::from_le_bytes([res[0], res[1]]),
++            error: u16::from_le_bytes([res[2], res[3]]),
++        };
++    }
++    if kind != QMI_TYPE_INDICATION
++        || (msg_id != QMI_SNS_CLIENT_REPORT_IND && msg_id != QMI_SNS_CLIENT_JUMBO_REPORT_IND)
++    {
++        return Reply::Other;
++    }
++    let Some(mut body) = tlv(0x02) else {
++        return Reply::Other;
++    };
++    // The payload is a length-prefixed sns_client_event_msg.
++    if body.len() >= 2 && u16::from_le_bytes([body[0], body[1]]) as usize == body.len() - 2 {
++        body = &body[2..];
++    }
++    let Some(fields) = decode(body) else {
++        return Reply::Other;
++    };
++    let mut suid = None;
++    let mut events = Vec::new();
++    for (field, value) in fields {
++        match (field, value) {
++            (1, Value::Bytes(b)) => suid = parse_suid(b),
++            (2, Value::Bytes(b)) => {
++                let Some(ev) = decode(b) else { continue };
++                let mut id = None;
++                let mut payload: &[u8] = &[];
++                for (f, v) in ev {
++                    match (f, v) {
++                        (1, Value::Fixed32(x)) => id = Some(u32::from_le_bytes(x)),
++                        (3, Value::Bytes(p)) => payload = p,
++                        _ => {}
++                    }
++                }
++                if let Some(id) = id {
++                    events.push((id, payload));
++                }
++            }
++            _ => {}
++        }
++    }
++    match suid {
++        Some(suid) => Reply::Report { suid, events },
++        None => Reply::Other,
++    }
++}
++
++/// The data type and SUIDs a sns_suid_event names.
++pub fn parse_suid_event(payload: &[u8]) -> Option<(String, Vec<Suid>)> {
++    let mut data_type = String::new();
++    let mut suids = Vec::new();
++    for (field, value) in decode(payload)? {
++        match (field, value) {
++            (1, Value::Bytes(b)) => data_type = String::from_utf8_lossy(b).into_owned(),
++            (2, Value::Bytes(b)) => suids.extend(parse_suid(b)),
++            _ => {}
++        }
++    }
++    Some((data_type, suids))
++}
++
++/// The samples of a sns_std_sensor_event (repeated float data = 1, packed or not).
++pub fn parse_sensor_event(payload: &[u8]) -> Vec<f32> {
++    let mut out = Vec::new();
++    for (field, value) in decode(payload).unwrap_or_default() {
++        match (field, value) {
++            (1, Value::Fixed32(x)) => out.push(f32::from_le_bytes(x)),
++            (1, Value::Bytes(b)) => out.extend(
++                b.chunks_exact(4)
++                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
++            ),
++            _ => {}
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn suid_request_encoding() {
++        let got = suid_request(1, "accel");
++        assert_eq!(&got[..7], &[0x00, 0x01, 0x00, 0x20, 0x00, (got.len() - 7) as u8, 0x00]);
++        let pb = &got[12..];
++        let fields = decode(pb).unwrap();
++        assert!(matches!(fields[1], (2, Value::Fixed32(x)) if u32::from_le_bytes(x) == MSGID_SUID_REQ));
++    }
++
++    #[test]
++    fn report_roundtrip() {
++        let mut ev = Vec::new();
++        pb_fixed32(1, MSGID_STD_SENSOR_EVENT, &mut ev);
++        pb_fixed64(2, 1234, &mut ev);
++        let mut data = Vec::new();
++        for f in [0.5f32, -9.75, 1.0] {
++            key(1, 5, &mut data);
++            data.extend_from_slice(&f.to_le_bytes());
++        }
++        pb_bytes(3, &data, &mut ev);
++        let mut suid = Vec::new();
++        pb_fixed64(1, 7, &mut suid);
++        pb_fixed64(2, 9, &mut suid);
++        let mut msg = Vec::new();
++        pb_bytes(1, &suid, &mut msg);
++        pb_bytes(2, &ev, &mut msg);
++        let mut body = (msg.len() as u16).to_le_bytes().to_vec();
++        body.extend_from_slice(&msg);
++        let mut dgram = vec![QMI_TYPE_INDICATION, 0, 0];
++        dgram.extend_from_slice(&QMI_SNS_CLIENT_REPORT_IND.to_le_bytes());
++        dgram.extend_from_slice(&((body.len() + 3) as u16).to_le_bytes());
++        dgram.push(0x02);
++        dgram.extend_from_slice(&(body.len() as u16).to_le_bytes());
++        dgram.extend_from_slice(&body);
++        match parse_reply(&dgram) {
++            Reply::Report { suid, events } => {
++                assert_eq!(suid, Suid { low: 7, high: 9 });
++                assert_eq!(events.len(), 1);
++                assert_eq!(events[0].0, MSGID_STD_SENSOR_EVENT);
++                assert_eq!(parse_sensor_event(events[0].1), vec![0.5, -9.75, 1.0]);
++            }
++            other => panic!("unexpected {other:?}"),
++        }
++    }
++}
+diff --git a/src/drivers/ssc/qrtr.rs b/src/drivers/ssc/qrtr.rs
+new file mode 100644
+index 0000000..fcb532d
+--- /dev/null
++++ b/src/drivers/ssc/qrtr.rs
+@@ -0,0 +1,213 @@
++//! A minimal AF_QIPCRTR datagram socket and QRTR name-service lookup.
++//!
++//! std has no AF_QIPCRTR support, so the few libc calls needed are declared here.
++use std::{
++    ffi::c_void,
++    io,
++    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
++    time::{Duration, Instant},
++};
++
++use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
++
++const AF_QIPCRTR: i32 = 42;
++const SOCK_DGRAM: i32 = 2;
++const SOCK_NONBLOCK: i32 = 0o4000;
++const SOCK_CLOEXEC: i32 = 0o2000000;
++
++/// The QRTR name service's port on every node.
++const QRTR_PORT_CTRL: u32 = 0xffff_fffe;
++const QRTR_TYPE_NEW_SERVER: u32 = 4;
++const QRTR_TYPE_NEW_LOOKUP: u32 = 10;
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct SockaddrQrtr {
++    sq_family: u16,
++    sq_node: u32,
++    sq_port: u32,
++}
++
++extern "C" {
++    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
++    fn sendto(
++        fd: i32,
++        buf: *const c_void,
++        len: usize,
++        flags: i32,
++        addr: *const SockaddrQrtr,
++        addrlen: u32,
++    ) -> isize;
++    fn recvfrom(
++        fd: i32,
++        buf: *mut c_void,
++        len: usize,
++        flags: i32,
++        addr: *mut SockaddrQrtr,
++        addrlen: *mut u32,
++    ) -> isize;
++    fn getsockname(fd: i32, addr: *mut SockaddrQrtr, addrlen: *mut u32) -> i32;
++    fn bind(fd: i32, addr: *const SockaddrQrtr, addrlen: u32) -> i32;
++}
++
++/// A non-blocking AF_QIPCRTR datagram socket.
++#[derive(Debug)]
++pub struct QrtrSocket {
++    fd: OwnedFd,
++}
++
++impl QrtrSocket {
++    pub fn new() -> io::Result<Self> {
++        // SAFETY: plain socket(2) call; the returned descriptor is owned below.
++        let fd = unsafe { socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: fd is a freshly created descriptor nothing else owns.
++        let sock = Self {
++            fd: unsafe { OwnedFd::from_raw_fd(fd) },
++        };
++        // An unbound socket cannot receive until its first send, so bind it as libqrtr does
++        let addr = SockaddrQrtr {
++            sq_family: AF_QIPCRTR as u16,
++            sq_node: sock.local_node()?,
++            sq_port: 0,
++        };
++        // SAFETY: addr is valid for its size.
++        if unsafe {
++            bind(
++                sock.fd.as_raw_fd(),
++                &addr,
++                std::mem::size_of::<SockaddrQrtr>() as u32,
++            )
++        } < 0
++        {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(sock)
++    }
++
++    /// Send one datagram to the given QRTR node and port.
++    pub fn send_to(&self, node: u32, port: u32, buf: &[u8]) -> io::Result<()> {
++        let addr = SockaddrQrtr {
++            sq_family: AF_QIPCRTR as u16,
++            sq_node: node,
++            sq_port: port,
++        };
++        // SAFETY: buf and addr are valid for the lengths given.
++        let ret = unsafe {
++            sendto(
++                self.fd.as_raw_fd(),
++                buf.as_ptr() as *const c_void,
++                buf.len(),
++                0,
++                &addr,
++                std::mem::size_of::<SockaddrQrtr>() as u32,
++            )
++        };
++        if ret < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    /// Receive one datagram without blocking: Ok(None) when none is queued.
++    pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<(usize, u32, u32)>> {
++        let mut addr = SockaddrQrtr::default();
++        let mut len = std::mem::size_of::<SockaddrQrtr>() as u32;
++        // SAFETY: buf and addr are valid for the lengths given.
++        let ret = unsafe {
++            recvfrom(
++                self.fd.as_raw_fd(),
++                buf.as_mut_ptr() as *mut c_void,
++                buf.len(),
++                0,
++                &mut addr,
++                &mut len,
++            )
++        };
++        if ret < 0 {
++            let err = io::Error::last_os_error();
++            if err.kind() == io::ErrorKind::WouldBlock {
++                return Ok(None);
++            }
++            return Err(err);
++        }
++        Ok(Some((ret as usize, addr.sq_node, addr.sq_port)))
++    }
++
++    /// Receive one datagram, waiting until the deadline at most.
++    pub fn recv_until(
++        &self,
++        buf: &mut [u8],
++        deadline: Instant,
++    ) -> io::Result<Option<(usize, u32, u32)>> {
++        loop {
++            if let Some(got) = self.try_recv(buf)? {
++                return Ok(Some(got));
++            }
++            let left = deadline.saturating_duration_since(Instant::now());
++            if left.is_zero() {
++                return Ok(None);
++            }
++            let ms = left.as_millis().clamp(1, u16::MAX as u128) as u16;
++            let mut fds = [PollFd::new(
++                // SAFETY: the descriptor lives as long as self.
++                unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd.as_raw_fd()) },
++                PollFlags::POLLIN,
++            )];
++            match poll(&mut fds, PollTimeout::from(ms)) {
++                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
++                Err(e) => return Err(io::Error::from(e)),
++            }
++        }
++    }
++
++    fn local_node(&self) -> io::Result<u32> {
++        let mut addr = SockaddrQrtr::default();
++        let mut len = std::mem::size_of::<SockaddrQrtr>() as u32;
++        // SAFETY: addr is valid for len bytes.
++        if unsafe { getsockname(self.fd.as_raw_fd(), &mut addr, &mut len) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(addr.sq_node)
++    }
++
++    /// The (node, port) of the first server of `service`, if one is registered.
++    pub fn lookup(service: u32, timeout: Duration) -> io::Result<Option<(u32, u32)>> {
++        let sock = QrtrSocket::new()?;
++        let node = sock.local_node()?;
++        let mut pkt = [0u8; 20];
++        pkt[0..4].copy_from_slice(&QRTR_TYPE_NEW_LOOKUP.to_le_bytes());
++        pkt[4..8].copy_from_slice(&service.to_le_bytes());
++        // instance 0: any version and instance
++        sock.send_to(node, QRTR_PORT_CTRL, &pkt)?;
++
++        let deadline = Instant::now() + timeout;
++        let mut buf = [0u8; 64];
++        while let Some((len, _, _)) = sock.recv_until(&mut buf, deadline)? {
++            if len < 20 {
++                continue;
++            }
++            let word = |i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
++            if word(0) != QRTR_TYPE_NEW_SERVER {
++                continue;
++            }
++            let (svc, node, port) = (word(4), word(12), word(16));
++            // The name service ends the list with an all-zero server.
++            if svc == 0 && word(8) == 0 && node == 0 && port == 0 {
++                return Ok(None);
++            }
++            if svc == service {
++                return Ok(Some((node, port)));
++            }
++        }
++        Ok(None)
++    }
++}
++
++impl AsRawFd for QrtrSocket {
++    fn as_raw_fd(&self) -> RawFd {
++        self.fd.as_raw_fd()
++    }
++}
+diff --git a/src/input/composite_device/mod.rs b/src/input/composite_device/mod.rs
+index 3cca2ba..481f12b 100644
+--- a/src/input/composite_device/mod.rs
++++ b/src/input/composite_device/mod.rs
+@@ -35,8 +35,8 @@ use crate::{
+         output_capability::OutputCapability,
+         output_event::UinputOutputEvent,
+         source::{
+-            evdev::EventDevice, hidraw::HidRawDevice, iio::IioDevice, led::LedDevice,
+-            tty::TtyDevice, SourceDevice,
++            evdev::EventDevice, fastrpc::FastRpcDevice, hidraw::HidRawDevice, iio::IioDevice,
++            led::LedDevice, tty::TtyDevice, SourceDevice,
+         },
+         target::TargetDeviceTypeId,
+     },
+@@ -644,6 +644,10 @@ impl CompositeDevice {
+                 log::debug!("Skipping unhiding IIO device: {source_path}");
+                 continue;
+             }
++            if source_path.starts_with("/dev/fastrpc") {
++                log::debug!("Skipping unhiding FastRPC device: {source_path}");
++                continue;
++            }
+             log::debug!("Un-hiding device: {}", source_path);
+             if let Err(e) = unhide_device(source_path.clone()).await {
+                 log::debug!("Unable to unhide device {source_path}: {:?}", e);
+@@ -1740,8 +1744,11 @@ impl CompositeDevice {
+                     .as_ref()
+                     .and_then(|c| c.passthrough)
+                     .unwrap_or(false);
+-                let should_hide =
+-                    !should_passthru && subsystem.as_str() != "iio" && subsystem.as_str() != "tty";
++                // Never hide a FastRPC node, hexagonrpcd serves the DSP through it
++                let should_hide = !should_passthru
++                    && subsystem.as_str() != "iio"
++                    && subsystem.as_str() != "tty"
++                    && subsystem.as_str() != "fastrpc";
+                 if should_hide {
+                     let source_path = device.devnode();
+                     // The device should be hidden if either the udev device has
+@@ -1794,6 +1801,11 @@ impl CompositeDevice {
+                         let device = TtyDevice::new(device, self.client(), source_config.clone())?;
+                         SourceDevice::Tty(device)
+                     }
++                    "fastrpc" => {
++                        log::debug!("Adding FastRPC source device: {:?}", device.sysname());
++                        let device = FastRpcDevice::new(device, self.client(), source_config.clone())?;
++                        SourceDevice::FastRpc(device)
++                    }
+                     _ => {
+                         return Err(format!(
+                             "Unspported subsystem: {subsystem}, unable to add source device {}",
+diff --git a/src/input/manager.rs b/src/input/manager.rs
+index 2c55128..be9c32d 100644
+--- a/src/input/manager.rs
++++ b/src/input/manager.rs
+@@ -27,20 +27,20 @@ use crate::config::{
+ };
+ use crate::dbus::interface::{
+     source::{
+-        evdev::SourceEventDeviceInterface, hidraw::SourceHIDRawInterface,
+-        iio_imu::SourceIioImuInterface, led::SourceLedInterface, tty::SourceTtyInterface,
++        evdev::SourceEventDeviceInterface, fastrpc::SourceFastRpcInterface,
++        hidraw::SourceHIDRawInterface, iio_imu::SourceIioImuInterface, led::SourceLedInterface, tty::SourceTtyInterface,
+         udev::SourceUdevDeviceInterface,
+     },
+     DBusInterfaceManager,
+ };
+ use crate::dmi::{data::DMIData, get_cpu_info};
+ use crate::input::{
+-    source::{evdev, hidraw, iio, led, tty},
++    source::{evdev, fastrpc, hidraw, iio, led, tty},
+     target::{TargetDevice, TargetDeviceTypeId},
+ };
+ use crate::udev::{
+     self,
+-    device::{AttributeGetter, UdevDevice},
++    device::{lookup_device, AttributeGetter, UdevDevice},
+ };
+ use crate::watcher::{self, WatchEvent};
+ use crate::{
+@@ -672,9 +672,7 @@ impl Manager {
+             self.uninitialized_udev_devices.keys().cloned().collect();
+         for (subsystem, sysname) in uninitialized {
+             let key = (subsystem.clone(), sysname.clone());
+-            let Ok(device) =
+-                ::udev::Device::from_subsystem_sysname(subsystem.clone(), sysname.clone())
+-            else {
++            let Ok(device) = lookup_device(&subsystem, &sysname) else {
+                 log::debug!("Device {subsystem}/{sysname} is no longer present, dropping from uninitialized list");
+                 self.uninitialized_udev_devices.remove(&key);
+                 continue;
+@@ -1389,6 +1387,7 @@ impl Manager {
+                 "iio" => iio::get_dbus_path(sys_name),
+                 "leds" => led::get_dbus_path(sys_name),
+                 "tty" => tty::get_dbus_path(sys_name),
++                "fastrpc" => fastrpc::get_dbus_path(sys_name),
+                 _ => return Err(format!("Device subsystem not supported: {subsystem:?}").into()),
+             };
+             let conn = self.dbus.connection().clone();
+@@ -1416,6 +1415,10 @@ impl Manager {
+                     let tty_iface = SourceTtyInterface::new(dev);
+                     dbus.register(tty_iface);
+                 }
++                "fastrpc" => {
++                    let fastrpc_iface = SourceFastRpcInterface::new(dev);
++                    dbus.register(fastrpc_iface);
++                }
+                 _ => (),
+             }
+ 
+@@ -1596,6 +1599,24 @@ impl Manager {
+                 }
+             }
+ 
++            "fastrpc" => {
++                log::debug!(
++                    "FastRPC device added: {} ({})",
++                    device.name(),
++                    device.sysname()
++                );
++
++                // Check to see if the device is virtual
++                if device.is_virtual() {
++                    // note: FastRPC devices seem to always be virtual, allow it
++                    log::trace!(
++                        "{dev_name} ({dev_sysname}) is virtual, using it anyways (fastrpc)"
++                    );
++                } else {
++                    log::trace!("Device {dev_name} ({dev_sysname}) is real - {dev_path}");
++                }
++            }
++
+             _ => {
+                 return Err(format!("Device subsystem not supported: {subsystem:?}").into());
+             }
+@@ -1723,13 +1744,11 @@ impl Manager {
+                 WatchEvent::Create { name, base_path } => {
+                     let subsystem = {
+                         match base_path.as_str() {
+-                            "/dev" => {
+-                                if !name.starts_with("hidraw") {
+-                                    None
+-                                } else {
+-                                    Some("hidraw")
+-                                }
+-                            }
++                            "/dev" => match &name {
++                                x if x.starts_with("hidraw") => Some("hidraw"),
++                                x if x.starts_with("fastrpc") => Some("fastrpc"),
++                                _ => None,
++                            },
+                             "/dev/input" => Some("input"),
+ 
+                             _ => None,
+@@ -1759,10 +1778,7 @@ impl Manager {
+ 
+                         // Try to get the device from udev to check its initialization state
+                         {
+-                            let Ok(device) = ::udev::Device::from_subsystem_sysname(
+-                                subsystem.to_string(),
+-                                name.clone(),
+-                            ) else {
++                            let Ok(device) = lookup_device(subsystem, &name) else {
+                                 log::debug!(
+                                     "Unable to create UdevDevice from {base_path}/{name} to check initialization"
+                                 );
+@@ -1782,9 +1798,7 @@ impl Manager {
+                     }
+ 
+                     // Create a udev device for the device
+-                    let Ok(device) =
+-                        ::udev::Device::from_subsystem_sysname(subsystem.to_string(), name.clone())
+-                    else {
++                    let Ok(device) = lookup_device(subsystem, &name) else {
+                         log::warn!("Unable to create UdevDevice from {base_path}/{name}");
+                         continue;
+                     };
+@@ -1836,6 +1850,15 @@ impl Manager {
+         let tty_devices = tty_devices.into_iter().map(|dev| dev.into()).collect();
+         Manager::discover_devices(cmd_tx, tty_devices).await?;
+ 
++        // FastRPC devices are part of the "misc" subsystem (but always have the "fastrpc" prefix)
++        let fastrpc_devices = udev::discover_devices("misc")?;
++        let fastrpc_devices = fastrpc_devices
++            .into_iter()
++            .filter(|x| x.sysname().to_string_lossy().starts_with("fastrpc"))
++            .map(|dev| dev.into())
++            .collect();
++        Manager::discover_devices(cmd_tx, fastrpc_devices).await?;
++        
+         Ok(())
+     }
+ 
+diff --git a/src/input/source/fastrpc.rs b/src/input/source/fastrpc.rs
+new file mode 100644
+index 0000000..4a88e0b
+--- /dev/null
++++ b/src/input/source/fastrpc.rs
+@@ -0,0 +1,112 @@
++pub mod ssc_imu;
++
++use std::error::Error;
++
++use crate::{
++    config,
++    constants::BUS_SOURCES_PREFIX,
++    input::{
++        capability::Capability, composite_device::client::CompositeDeviceClient,
++        info::DeviceInfoRef, output_capability::OutputCapability, source::fastrpc::ssc_imu::SscImu,
++    },
++    udev::device::UdevDevice,
++};
++
++use super::{InputError, OutputError, SourceDeviceCompatible, SourceDriver};
++
++enum DriverType {
++    // Unknown,
++    SscImu,
++}
++
++/// [FastRpcDevice] represents a device (likely the Sensor Core) using the Qualcomm FastRPC subsystem.
++#[derive(Debug)]
++pub enum FastRpcDevice {
++    SscImu(SourceDriver<SscImu>),
++}
++
++impl SourceDeviceCompatible for FastRpcDevice {
++    fn get_device_ref(&self) -> DeviceInfoRef<'_> {
++        match self {
++            FastRpcDevice::SscImu(source_driver) => source_driver.info_ref(),
++        }
++    }
++
++    fn get_id(&self) -> String {
++        match self {
++            FastRpcDevice::SscImu(source_driver) => source_driver.get_id(),
++        }
++    }
++
++    fn client(&self) -> super::client::SourceDeviceClient {
++        match self {
++            FastRpcDevice::SscImu(source_driver) => source_driver.client(),
++        }
++    }
++
++    async fn run(self) -> Result<(), Box<dyn Error>> {
++        match self {
++            FastRpcDevice::SscImu(source_driver) => source_driver.run().await,
++        }
++    }
++
++    fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
++        match self {
++            FastRpcDevice::SscImu(source_driver) => source_driver.get_capabilities(),
++        }
++    }
++
++    fn get_output_capabilities(&self) -> Result<Vec<OutputCapability>, OutputError> {
++        Ok(vec![])
++    }
++
++    fn get_device_path(&self) -> String {
++        match self {
++            FastRpcDevice::SscImu(source_driver) => source_driver.get_device_path(),
++        }
++    }
++}
++
++impl FastRpcDevice {
++    /// Create a new [FastRpcDevice] associated with the given device and
++    /// composite device. The appropriate driver will be selected based on
++    /// the provided device.
++    pub fn new(
++        device_info: UdevDevice,
++        composite_device: CompositeDeviceClient,
++        conf: Option<config::SourceDevice>,
++    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let driver_type = FastRpcDevice::get_driver_type(&device_info);
++
++        let imu_config = conf
++            .as_ref()
++            .and_then(|c| c.config.clone())
++            .and_then(|c| c.imu);
++
++        match driver_type {
++            // DriverType::Unknown => Err("No driver for FastRPC interface found".into()),
++            DriverType::SscImu => {
++                let device = SscImu::new(device_info.clone(), imu_config)?;
++                let source_device =
++                    SourceDriver::new(composite_device, device, device_info.into(), conf);
++                Ok(Self::SscImu(source_device))
++            }
++        }
++    }
++
++    /// Return the driver type for the given device info
++    fn get_driver_type(device: &UdevDevice) -> DriverType {
++        let device_name = device.name();
++        let name = device_name.as_str();
++        log::debug!("Finding driver for FastRPC interface: {name}");
++
++        // TODO(gio)
++        DriverType::SscImu
++    }
++}
++
++/// Returns the DBus path for an [FastRpcDevice] from a device id (E.g. fastrpc:device0)
++pub fn get_dbus_path(id: String) -> String {
++    let name = id.replace([':', '-', '.'], "_");
++    format!("{}/{}", BUS_SOURCES_PREFIX, name)
++}
+diff --git a/src/input/source/fastrpc/ssc_imu.rs b/src/input/source/fastrpc/ssc_imu.rs
+new file mode 100644
+index 0000000..dfd8eea
+--- /dev/null
++++ b/src/input/source/fastrpc/ssc_imu.rs
+@@ -0,0 +1,160 @@
++use std::{
++    collections::HashSet,
++    error::Error,
++    fmt::Debug,
++    fs,
++    path::{Path, PathBuf},
++};
++
++use crate::{
++    config::{ImuConfig, MountMatrix},
++    drivers::ssc::{self, driver::Driver},
++    input::{
++        capability::{Capability, Source},
++        event::{native::NativeEvent, value::InputValue},
++        source::{InputError, SourceInputDevice, SourceOutputDevice},
++    },
++    udev::device::UdevDevice,
++};
++
++const ACCEL: Capability = Capability::Accelerometer(Source::Center);
++const GYRO: Capability = Capability::Gyroscope(Source::Center);
++
++/// The Sensor Core's accelerometer and gyroscope, filtered by default so the stream stays off.
++pub struct SscImu {
++    driver: Driver,
++}
++
++impl SscImu {
++    pub fn new(
++        _device_info: UdevDevice,
++        imu_config: Option<ImuConfig>,
++    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let mount_matrix = imu_config
++            .as_ref()
++            .and_then(|c| c.mount_matrix.clone())
++            .unwrap_or_else(|| {
++                let rotation = panel_rotation().unwrap_or(0);
++                log::info!("SSC: mount matrix from the panel's rotation ({rotation})");
++                panel_mount_matrix(rotation)
++            });
++        let driver = Driver::new(Some(mount_matrix))?;
++        Ok(Self { driver })
++    }
++}
++
++impl SourceInputDevice for SscImu {
++    fn poll(&mut self) -> Result<Vec<NativeEvent>, InputError> {
++        let events = self.driver.poll()?;
++        Ok(events.into_iter().map(translate_event).collect())
++    }
++
++    fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
++        Ok(CAPABILITIES.into())
++    }
++
++    /// Stream while either sensor is unfiltered, stop when both are.
++    fn update_event_filter(&mut self, events: HashSet<Capability>) -> Result<(), InputError> {
++        let wanted = !(events.contains(&ACCEL) && events.contains(&GYRO));
++        self.driver.set_streaming(wanted);
++        Ok(())
++    }
++
++    fn get_default_event_filter(&self) -> Result<HashSet<Capability>, InputError> {
++        Ok(HashSet::from([ACCEL, GYRO]))
++    }
++}
++
++impl SourceOutputDevice for SscImu {}
++
++impl Debug for SscImu {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SscImu").finish()
++    }
++}
++
++/// Translate a driver event into a native event in m/s² and rad/s.
++fn translate_event(event: ssc::event::Event) -> NativeEvent {
++    let (cap, data) = match event {
++        ssc::event::Event::Accelerometer(data) => (ACCEL, data),
++        ssc::event::Event::Gyro(data) => (GYRO, data),
++    };
++    let value = InputValue::Vector3 {
++        x: Some(data.x),
++        y: Some(data.y),
++        z: Some(data.z),
++    };
++    NativeEvent::new(cap, value)
++}
++
++/// The mount matrix for a panel's device-tree `rotation`: the Sensor Core reports in the
++/// panel's frame, the DualSense frame is the chassis's.
++fn panel_mount_matrix(rotation: u32) -> MountMatrix {
++    let (x, z) = match rotation {
++        90 => ([0.0, -1.0, 0.0], [-1.0, 0.0, 0.0]),
++        180 => ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
++        270 => ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
++        _ => ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
++    };
++    MountMatrix {
++        x,
++        y: [0.0, 0.0, 1.0],
++        z,
++    }
++}
++
++/// The `rotation` of the device tree's first panel, if any.
++fn panel_rotation() -> Option<u32> {
++    fn walk(dir: &Path, depth: u32, found: &mut Vec<PathBuf>) {
++        let Ok(entries) = fs::read_dir(dir) else {
++            return;
++        };
++        for entry in entries.flatten() {
++            let path = entry.path();
++            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
++                continue;
++            }
++            if entry.file_name().to_string_lossy().starts_with("panel") {
++                let rotation = path.join("rotation");
++                if rotation.is_file() {
++                    found.push(rotation);
++                }
++            } else if depth > 0 {
++                walk(&path, depth - 1, found);
++            }
++        }
++    }
++    let mut found = Vec::new();
++    walk(Path::new("/sys/firmware/devicetree/base"), 5, &mut found);
++    found.sort();
++    let bytes = fs::read(found.first()?).ok()?;
++    Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
++}
++
++/// List of all capabilities that the driver implements
++pub const CAPABILITIES: &[Capability] = &[ACCEL, GYRO];
++
++#[cfg(test)]
++mod tests {
++    use super::panel_mount_matrix;
++
++    /// Each rotation must land on the DualSense axes: right = +x, out of the screen = +y, up = -z.
++    #[test]
++    fn panel_matrices_land_on_the_dualsense_axes() {
++        let rotate = |m: &crate::config::MountMatrix, v: [f64; 3]| {
++            let dot = |r: [f64; 3]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
++            [dot(m.x), dot(m.y), dot(m.z)]
++        };
++        // (rotation, SSC reading upright, right edge up, flat)
++        let boards = [
++            (270, [-9.4, 0.2, 2.9], [0.4, 9.7, 1.4], [0.0, 0.1, 10.1]),
++            (90, [9.5, -0.2, 2.6], [0.0, -9.8, 1.5], [-1.2, 0.0, 9.7]),
++        ];
++        for (rotation, upright, right_up, flat) in boards {
++            let m = panel_mount_matrix(rotation);
++            assert!(rotate(&m, upright)[2] < -9.0, "{rotation}: upright is -z");
++            assert!(rotate(&m, right_up)[0] > 9.0, "{rotation}: right edge up is +x");
++            assert!(rotate(&m, flat)[1] > 9.0, "{rotation}: flat is +y");
++        }
++    }
++}
+diff --git a/src/input/source/mod.rs b/src/input/source/mod.rs
+index 5844fce..e497708 100644
+--- a/src/input/source/mod.rs
++++ b/src/input/source/mod.rs
+@@ -16,8 +16,8 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
+ use crate::config;
+ 
+ use self::{
+-    client::SourceDeviceClient, command::SourceCommand, evdev::EventDevice, hidraw::HidRawDevice,
+-    iio::IioDevice, tty::TtyDevice,
++    client::SourceDeviceClient, command::SourceCommand, evdev::EventDevice, fastrpc::FastRpcDevice,
++    hidraw::HidRawDevice, iio::IioDevice, tty::TtyDevice,
+ };
+ 
+ use super::{
+@@ -32,6 +32,7 @@ use super::{
+ pub mod client;
+ pub mod command;
+ pub mod evdev;
++pub mod fastrpc;
+ pub mod hidraw;
+ pub mod iio;
+ pub mod led;
+@@ -628,6 +629,7 @@ pub(crate) trait SourceDeviceCompatible {
+ #[derive(Debug)]
+ pub enum SourceDevice {
+     Event(EventDevice),
++    FastRpc(FastRpcDevice),
+     HidRaw(HidRawDevice),
+     Iio(IioDevice),
+     Led(LedDevice),
+@@ -639,6 +641,7 @@ impl SourceDevice {
+     pub fn get_device_ref(&self) -> DeviceInfoRef<'_> {
+         match self {
+             SourceDevice::Event(device) => device.get_device_ref(),
++            SourceDevice::FastRpc(device) => device.get_device_ref(),
+             SourceDevice::HidRaw(device) => device.get_device_ref(),
+             SourceDevice::Iio(device) => device.get_device_ref(),
+             SourceDevice::Led(device) => device.get_device_ref(),
+@@ -650,6 +653,7 @@ impl SourceDevice {
+     pub fn get_id(&self) -> String {
+         match self {
+             SourceDevice::Event(device) => device.get_id(),
++            SourceDevice::FastRpc(device) => device.get_id(),
+             SourceDevice::HidRaw(device) => device.get_id(),
+             SourceDevice::Iio(device) => device.get_id(),
+             SourceDevice::Led(device) => device.get_id(),
+@@ -661,6 +665,7 @@ impl SourceDevice {
+     pub fn get_persistent_id(&self) -> Option<String> {
+         match self {
+             SourceDevice::Event(device) => device.get_serial(),
++            SourceDevice::FastRpc(_) => None,
+             SourceDevice::HidRaw(device) => device.get_serial(),
+             SourceDevice::Iio(_) => None,
+             SourceDevice::Led(_) => None,
+@@ -672,6 +677,7 @@ impl SourceDevice {
+     pub fn client(&self) -> SourceDeviceClient {
+         match self {
+             SourceDevice::Event(device) => device.client(),
++            SourceDevice::FastRpc(device) => device.client(),
+             SourceDevice::HidRaw(device) => device.client(),
+             SourceDevice::Iio(device) => device.client(),
+             SourceDevice::Led(device) => device.client(),
+@@ -683,6 +689,7 @@ impl SourceDevice {
+     pub async fn run(self) -> Result<(), Box<dyn Error>> {
+         match self {
+             SourceDevice::Event(device) => device.run().await,
++            SourceDevice::FastRpc(device) => device.run().await,
+             SourceDevice::HidRaw(device) => device.run().await,
+             SourceDevice::Iio(device) => device.run().await,
+             SourceDevice::Led(device) => device.run().await,
+@@ -694,6 +701,7 @@ impl SourceDevice {
+     pub fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
+         match self {
+             SourceDevice::Event(device) => device.get_capabilities(),
++            SourceDevice::FastRpc(device) => device.get_capabilities(),
+             SourceDevice::HidRaw(device) => device.get_capabilities(),
+             SourceDevice::Iio(device) => device.get_capabilities(),
+             SourceDevice::Led(device) => device.get_capabilities(),
+@@ -705,6 +713,7 @@ impl SourceDevice {
+     pub fn get_output_capabilities(&self) -> Result<Vec<OutputCapability>, OutputError> {
+         match self {
+             SourceDevice::Event(device) => device.get_output_capabilities(),
++            SourceDevice::FastRpc(device) => device.get_output_capabilities(),
+             SourceDevice::HidRaw(device) => device.get_output_capabilities(),
+             SourceDevice::Iio(device) => device.get_output_capabilities(),
+             SourceDevice::Led(device) => device.get_output_capabilities(),
+@@ -716,6 +725,7 @@ impl SourceDevice {
+     pub fn get_device_path(&self) -> String {
+         match self {
+             SourceDevice::Event(device) => device.get_device_path(),
++            SourceDevice::FastRpc(device) => device.get_device_path(),
+             SourceDevice::HidRaw(device) => device.get_device_path(),
+             SourceDevice::Iio(device) => device.get_device_path(),
+             SourceDevice::Led(device) => device.get_device_path(),
+diff --git a/src/udev/device.rs b/src/udev/device.rs
+index 719a91a..f6d7767 100644
+--- a/src/udev/device.rs
++++ b/src/udev/device.rs
+@@ -1,7 +1,6 @@
+ use std::{
+     collections::HashMap,
+     error::Error,
+-    ffi::OsStr,
+     fs::{self, read_link},
+     path::{Path, PathBuf},
+ };
+@@ -370,15 +369,12 @@ impl UdevDevice {
+         let devnode = format!("{base_path}/{name}");
+         let subsystem = {
+             match base_path {
+-                "/dev" => {
+-                    if name.starts_with("hidraw") {
+-                        Some("hidraw")
+-                    } else if name.starts_with("iio:") {
+-                        Some("iio")
+-                    } else {
+-                        None
+-                    }
+-                }
++                "/dev" => match &name {
++                    x if x.starts_with("hidraw") => Some("hidraw"),
++                    x if x.starts_with("iio:") => Some("iio"),
++                    x if x.starts_with("fastrpc") => Some("fastrpc"),
++                    _ => None,
++                },
+                 "/dev/input" => Some("input"),
+ 
+                 _ => None,
+@@ -388,7 +384,7 @@ impl UdevDevice {
+         .to_string();
+ 
+         // Try to look up the syspath of the device
+-        let result = ::udev::Device::from_subsystem_sysname(subsystem.clone(), name.to_string());
++        let result = lookup_device(&subsystem, name);
+         let syspath = match result.as_ref() {
+             Ok(device) => device.syspath().to_string_lossy().to_string(),
+             Err(_) => "".to_string(),
+@@ -439,15 +435,21 @@ impl UdevDevice {
+             Err(_) => return Default::default(),
+         };
+ 
++        let subsystem = match device.subsystem().map(|s| s.to_string_lossy().to_string()) {
++            // FastRPC has special behaviour, check the comment in "From<::udev::Device> for UdevDevice"
++            Some(x) if x == "misc" && device.sysname().to_string_lossy().starts_with("fastrpc") => {
++                "fastrpc".to_string()
++            }
++            Some(x) => x,
++            None => String::default(),
++        };
++
+         Self {
+             devnode: device
+                 .devnode()
+                 .map(|p| p.to_string_lossy().to_string())
+                 .unwrap_or_default(),
+-            subsystem: device
+-                .subsystem()
+-                .map(|s| s.to_string_lossy().to_string())
+-                .unwrap_or_default(),
++            subsystem,
+             syspath: device.syspath().to_string_lossy().to_string(),
+             sysname: device.sysname().to_string_lossy().to_string(),
+             name: Some(device.name().to_string()),
+@@ -636,6 +638,9 @@ impl UdevDevice {
+             "leds" => {
+                 format!("leds://{}", self.sysname)
+             }
++            "fastrpc" => {
++                format!("fastrpc://{}", self.sysname)
++            }
+             _ => "".to_string(),
+         }
+     }
+@@ -700,6 +705,15 @@ impl UdevDevice {
+     }
+ }
+ 
++/// Look up a device in udev, where FastRPC devices are part of the "misc" subsystem
++pub fn lookup_device(subsystem: &str, sysname: &str) -> std::io::Result<::udev::Device> {
++    let subsystem = match subsystem {
++        "fastrpc" => "misc",
++        _ => subsystem,
++    };
++    ::udev::Device::from_subsystem_sysname(subsystem.to_string(), sysname.to_string())
++}
++
+ impl From<::udev::Device> for UdevDevice {
+     fn from(device: ::udev::Device) -> Self {
+         let devnode = device
+@@ -707,11 +721,17 @@ impl From<::udev::Device> for UdevDevice {
+             .unwrap_or(Path::new(""))
+             .to_string_lossy()
+             .to_string();
+-        let subsystem = device
+-            .subsystem()
+-            .unwrap_or(OsStr::new(""))
+-            .to_string_lossy()
+-            .to_string();
++
++        let subsystem = match device.subsystem().map(|s| s.to_string_lossy().to_string()) {
++            // FastRPC devices are part of the "misc" subsystem
++            // Instead of handling that case everywhere, just check if the device is a fastrpc device and fake the subsystem
++            Some(x) if x == "misc" && device.sysname().to_string_lossy().starts_with("fastrpc") => {
++                "fastrpc".to_string()
++            }
++            Some(x) => x,
++            None => String::default(),
++        };
++
+         let sysname = device.sysname().to_string_lossy().to_string();
+         let syspath = device.syspath().to_string_lossy().to_string();
+         let properties = device.get_properties();
+-- 
+2.56.1
+
