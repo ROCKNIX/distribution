@@ -1152,7 +1152,7 @@ function set_gambatte() {
     if [ "${CORE}" = "gambatte" ]
     then
         GAMBATTECONF="${RETROARCH_PATH}/config/Gambatte/Gambatte.opt"
-        if [ ! -f "GAMBATTECONF" ]
+        if [ ! -f "${GAMBATTECONF}" ]
         then
             echo 'gambatte_gbc_color_correction = "disabled"' > ${GAMBATTECONF}
         else
