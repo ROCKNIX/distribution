@@ -1,0 +1,185 @@
+diff -ruN a/es-app/src/services/HttpServerThread.cpp b/es-app/src/services/HttpServerThread.cpp
+--- a/es-app/src/services/HttpServerThread.cpp	2026-12-21 21:17:47.753125891 +0100
++++ b/es-app/src/services/HttpServerThread.cpp	2026-12-21 21:17:47.762716908 +0100
+@@ -24,6 +24,7 @@
+ #include "scrapers/ThreadedScraper.h"
+ #include "guis/GuiUpdate.h"
+ #include "ContentInstaller.h"
++#include "guis/GuiGameOptions.h"
+ 
+ /* 
+ 
+@@ -596,6 +597,173 @@
+         res.set_content("OK", "text/plain");
+ 	});
+ 
++	// Retroid Pocket Duo: what the active theme uses for a system, so the
++	// bottom-screen drawer can follow it: the theme's menu colours and
++	// fonts, and the image elements of its system view (path, colour,
++	// size), all resolved for that system.
++	mHttpServer->Get(R"(/duo/theme/(/?.*))", [](const httplib::Request& req, httplib::Response& res)
++	{
++		auto hex = [](unsigned int c) { char b[12]; snprintf(b, sizeof(b), "%08X", c); return std::string(b); };
++		auto esc = [](const std::string& s)
++		{
++			std::string o;
++			for (unsigned char ch : s)
++			{
++				if (ch == '"' || ch == '\\') { o += '\\'; o += (char)ch; }
++				else if (ch >= 0x20) o += (char)ch;
++			}
++			return o;
++		};
++
++		std::string name = req.matches[1];
++		SystemData* system = nullptr;
++		for (auto sys : SystemData::sSystemVector)
++			if (sys->getName() == name)
++				system = sys;
++
++		auto menu = ThemeData::getMenuTheme();
++		std::string out = "{\"theme\": \"" + esc(Settings::getInstance()->getString("ThemeSet")) + "\"";
++		if (menu)
++		{
++			out += ", \"menu\": {\"background\": \"" + hex(menu->Background.color) + "\"" +
++				", \"text\": \"" + hex(menu->Text.color) + "\"" +
++				", \"selected\": \"" + hex(menu->Text.selectedColor) + "\"" +
++				", \"selector\": \"" + hex(menu->Text.selectorColor) + "\"" +
++				", \"title\": \"" + hex(menu->Title.color) + "\"" +
++				", \"font\": \"" + esc(menu->Text.font ? menu->Text.font->getPath() : "") + "\"" +
++				", \"titleFont\": \"" + esc(menu->Title.font ? menu->Title.font->getPath() : "") + "\"}";
++		}
++
++		out += ", \"images\": [";
++		auto theme = system ? system->getTheme() : nullptr;
++		if (theme)
++		{
++			bool first = true;
++			for (auto& el : theme->getElementNames("system", "image"))
++			{
++				auto elem = theme->getElement("system", el, "image");
++				if (!elem)
++					continue;
++				if (elem->has("visible") && !elem->get<bool>("visible"))
++					continue;
++
++				out += std::string(first ? "" : ", ") + "{\"name\": \"" + esc(el) + "\"";
++				out += std::string(", \"extra\": ") + (elem->extra ? "true" : "false");
++				if (elem->has("path"))
++					out += ", \"path\": \"" + esc(elem->get<std::string>("path")) + "\"";
++				if (elem->has("color"))
++					out += ", \"color\": \"" + hex(elem->get<unsigned int>("color")) + "\"";
++				if (elem->has("size"))
++				{
++					auto sz = elem->get<Vector2f>("size");
++					out += ", \"size\": [" + std::to_string(sz.x()) + ", " + std::to_string(sz.y()) + "]";
++				}
++				out += "}";
++				first = false;
++			}
++		}
++		out += "]}";
++
++		res.set_content(out, "application/json");
++	});
++
++	// Retroid Pocket Duo: touches on the bottom screen count as activity
++	// for the screensaver (and wake it up).
++	mHttpServer->Post("/duo/awake", [this](const httplib::Request& req, httplib::Response& res)
++	{
++		if (!isAllowed(req, res))
++			return;
++
++		Window* w = mWindow;
++		mWindow->postToUiThread([w]() { w->cancelScreenSaver(); });
++		res.set_content("OK", "text/html");
++	});
++
++	// Retroid Pocket Duo: the Return button, read by duo-shelf whatever has
++	// the pad. Closes the topmost menu, popup or text bar on the top
++	// screen, like B there. Answers "closed" or "none".
++	mHttpServer->Post("/duo/back", [this](const httplib::Request& req, httplib::Response& res)
++	{
++		if (!isAllowed(req, res))
++			return;
++
++		bool open = mWindow->getGuiStackSize() > 1;
++		Window* w = mWindow;
++		mWindow->postToUiThread([w]() {
++			w->cancelScreenSaver();
++			GuiComponent* top = w->peekGui();
++			if (top != nullptr && top != ViewController::get() && w->getGuiStackSize() > 1)
++				delete top;
++		});
++		res.set_content(open ? "closed" : "none", "text/plain");
++	});
++
++	// Retroid Pocket Duo: the Home button. Closes every menu, popup and
++	// text bar on the top screen and goes back to the first system.
++	mHttpServer->Post("/duo/home", [this](const httplib::Request& req, httplib::Response& res)
++	{
++		if (!isAllowed(req, res))
++			return;
++
++		Window* w = mWindow;
++		mWindow->postToUiThread([w]() {
++			w->cancelScreenSaver();
++			for (int guard = 0; guard < 32 && w->getGuiStackSize() > 1; guard++)
++			{
++				GuiComponent* top = w->peekGui();
++				if (top == nullptr || top == ViewController::get())
++					break;
++				delete top;
++			}
++			SystemData* first = SystemData::getFirstVisibleSystem();
++			if (first != nullptr)
++				ViewController::get()->goToSystemView(first);
++		});
++		res.set_content("OK", "text/plain");
++	});
++
++	// Retroid Pocket Duo: the bottom screen (duo-shelf) asks for a game's
++	// options menu (emulator, core, ...) on the top screen. Body: the
++	// game's path. Only when nothing else is open up there.
++	mHttpServer->Post("/duo/options", [this](const httplib::Request& req, httplib::Response& res)
++	{
++		if (!isAllowed(req, res))
++			return;
++
++		if (req.body.empty())
++		{
++			res.set_content("400 bad request - body is missing", "text/html");
++			res.status = 400;
++			return;
++		}
++
++		auto path = Utils::FileSystem::getAbsolutePath(req.body);
++
++		for (auto system : SystemData::sSystemVector)
++		{
++			if (system->isCollection() || !system->isGameSystem())
++				continue;
++
++			for (auto file : system->getRootFolder()->getFilesRecursive(GAME))
++			{
++				if (file->getFullPath() == path || file->getPath() == path)
++				{
++					Window* w = mWindow;
++					mWindow->postToUiThread([w, file]() {
++						w->cancelScreenSaver();
++						if (w->peekGui() == ViewController::get())
++							w->pushGui(new GuiGameOptions(w, file));
++					});
++					res.set_content("OK", "text/html");
++					return;
++				}
++			}
++		}
++
++		res.set_content("404 game not found", "text/html");
++		res.status = 404;
++	});
++
+ 	mHttpServer->Post("/launch", [this](const httplib::Request& req, httplib::Response& res)
+ 	{
+ 		if (!isAllowed(req, res))

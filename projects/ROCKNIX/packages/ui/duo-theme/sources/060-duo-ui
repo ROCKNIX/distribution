@@ -1,0 +1,86 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Duo dual-screen UI: EmulationStation hooks for the bottom-screen drawer.
+#   system-selected  tells duo-shelf which system is highlighted on top
+#   game-start/end   duo-shelf hides (and leaves the pad alone) in games
+
+mkdir -p /run/duo-ui
+S=/var/run/emulationstation/scripts
+
+mkdir -p ${S}/system-selected ${S}/game-start ${S}/game-end
+cat > ${S}/system-selected/duo-ui <<'EOT'
+#!/bin/sh
+printf '%s\n' "$1" > /run/duo-ui/system.tmp
+mv -f /run/duo-ui/system.tmp /run/duo-ui/system
+EOT
+cat > ${S}/game-start/duo-ui <<'EOT'
+#!/bin/sh
+touch /run/duo-ui/game
+EOT
+cat > ${S}/game-end/duo-ui <<'EOT'
+#!/bin/sh
+rm -f /run/duo-ui/game
+EOT
+chmod 0755 ${S}/system-selected/duo-ui ${S}/game-start/duo-ui \
+           ${S}/game-end/duo-ui
+rm -f /run/duo-ui/game
+
+# The old Duo top-screen theme is gone (the drawer works with any theme):
+# remove what earlier builds left behind, and fall back from it.
+THEMES=/storage/.config/emulationstation/themes
+if [ -L "${THEMES}/es-theme-duo" ] && [ ! -e "${THEMES}/es-theme-duo" ]; then
+  rm -f "${THEMES}/es-theme-duo"
+fi
+CFG=/storage/.config/emulationstation/es_settings.cfg
+if [ ! -e "${THEMES}/es-theme-duo" ] && grep -qs 'name="ThemeSet" value="es-theme-duo"' "${CFG}"; then
+  sed -i '/name="ThemeSet"/d' "${CFG}"
+fi
+rm -f /storage/.config/emulationstation/.duo-theme-default \
+      /storage/.config/emulationstation/.duo-theme-default-2
+rm -rf /storage/.cache/duo-shelf/top
+
+# The Duo Tiles theme: where ES looks for themes, and picked once on the
+# first start after it arrives (change it in UI settings as usual after).
+TILES=/usr/share/themes/es-theme-duo-tiles
+if [ -d "${TILES}" ]; then
+  mkdir -p "${THEMES}"
+  if [ ! -e "${THEMES}/es-theme-duo-tiles" ]; then
+    rm -f "${THEMES}/es-theme-duo-tiles"
+    ln -s "${TILES}" "${THEMES}/es-theme-duo-tiles"
+  fi
+  MARK=/storage/.config/emulationstation/.duo-tiles-default
+  if [ ! -e "${MARK}" ]; then
+    if [ ! -f "${CFG}" ] && [ -f /usr/config/emulationstation/es_settings.cfg ]; then
+      cp /usr/config/emulationstation/es_settings.cfg "${CFG}"
+    fi
+    if [ -f "${CFG}" ]; then
+      sed -i '/name="ThemeSet"/d' "${CFG}"
+      sed -i 's|</config>|\t<string name="ThemeSet" value="es-theme-duo-tiles" />\n</config>|' "${CFG}"
+      touch "${MARK}"
+    fi
+  fi
+fi
+# Duo Gothic, Duo Quest, Duo Jump, Duo Trainer: where ES looks for themes
+# (pick one in UI settings)
+OURS=""
+for T in es-theme-duo-gothic es-theme-duo-quest es-theme-duo-jump \
+         es-theme-duo-trainer; do
+  [ -d "/usr/share/themes/${T}" ] || continue
+  OURS="${OURS} ${T}"
+  mkdir -p "${THEMES}"
+  if [ ! -e "${THEMES}/${T}" ]; then
+    rm -f "${THEMES}/${T}"
+    ln -s "/usr/share/themes/${T}" "${THEMES}/${T}"
+  fi
+done
+# our themes' tiles with the system logos of the installed Art Book Next
+# (made once, then only when a logo or tile changes; before ES reads the
+# themes). A first run that needs longer carries on in the background:
+# those tiles show from the next start of ES.
+if { [ -d "${TILES}" ] || [ -n "${OURS}" ]; } && [ -x /usr/bin/duo-shelf ]; then
+  if ! timeout 45 /usr/bin/duo-shelf --logo-tiles >/dev/null 2>&1; then
+    ( nice -n 10 /usr/bin/duo-shelf --logo-tiles >/dev/null 2>&1 & )
+  fi
+fi
+# set again by duo-shelf when its carousel is up
+rm -f /run/duo-ui/carousel
