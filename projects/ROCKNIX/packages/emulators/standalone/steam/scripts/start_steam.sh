@@ -169,7 +169,11 @@ steam_dual_screen_begin() {
 
 # With Cornerstone on the bottom screen, gamescope runs as a KWin window
 steam_nested() {
-  [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ] && systemctl -q is-active cornerstone
+  [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ] || return 1
+  case "$(get_setting rocknix.bottomscreen.type)" in
+    cc|vc_cc) return 0 ;;
+  esac
+  return 1
 }
 
 steam_arm64_binfmt_and_proton_prep() {

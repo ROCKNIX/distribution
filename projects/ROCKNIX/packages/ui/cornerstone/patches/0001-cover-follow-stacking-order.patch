@@ -1,0 +1,91 @@
+--- a/src/cover.c
++++ b/src/cover.c
+@@ -32,6 +32,7 @@
+ 
+ struct window {
+ 	struct org_kde_plasma_window *handle;
++	char uuid[64];
+ 	char app_id[64];
+ 	uint32_t state;
+ 	uint32_t pid;
+@@ -41,6 +42,10 @@
+ 	struct wl_list link;
+ };
+ 
++#define MAX_STACK 64
++static char stack_order[MAX_STACK][64];
++static size_t stack_count;
++
+ /* Classes of the windows Cornerstone opens or starts (see ROCKNIX's dualscreen.js). */
+ static const char *const ours[] = { "cornerstone", "rocknix-bottom-player", "rocknix-bottom-app" };
+ 
+@@ -86,8 +91,21 @@
+ 	SDL_PushEvent(&ev);
+ }
+ 
+-/* Cornerstone is kept below every other window, so anything on top of its
+- * window's area covers it; no need to follow the stacking order. */
++static bool above(const struct window *own, const struct window *win)
++{
++	size_t own_at = stack_count, win_at = stack_count;
++
++	for (size_t i = 0; i < stack_count; i++) {
++		if (!strcmp(stack_order[i], own->uuid))
++			own_at = i;
++		if (!strcmp(stack_order[i], win->uuid))
++			win_at = i;
++	}
++	if (own_at == stack_count || win_at == stack_count)
++		return true;
++	return win_at > own_at;
++}
++
+ static void report(void)
+ {
+ 	const struct window *own = NULL, *win;
+@@ -99,7 +117,7 @@
+ 			own = win;
+ 	if (own) {
+ 		wl_list_for_each(win, &windows, link) {
+-			if (!visible(win) || is_ours(win))
++			if (!visible(win) || is_ours(win) || !above(own, win))
+ 				continue;
+ 			if (win->x < own->x + own->w && win->x + win->w > own->x &&
+ 			    win->y < own->y + own->h && win->y + win->h > own->y) {
+@@ -244,6 +262,7 @@
+ 	(void)id;
+ 	if (!win)
+ 		return;
++	snprintf(win->uuid, sizeof(win->uuid), "%s", uuid ? uuid : "");
+ 	win->handle = org_kde_plasma_window_management_get_window_by_uuid(m, uuid);
+ 	org_kde_plasma_window_add_listener(win->handle, &window_listener, win);
+ 	wl_list_insert(&windows, &win->link);
+@@ -275,7 +294,19 @@
+ {
+ 	(void)data;
+ 	(void)m;
+-	(void)uuids;
++	stack_count = 0;
++	while (uuids && *uuids && stack_count < MAX_STACK) {
++		const char *end = strchr(uuids, ';');
++		size_t len = end ? (size_t)(end - uuids) : strlen(uuids);
++
++		if (len >= sizeof(stack_order[0]))
++			len = sizeof(stack_order[0]) - 1;
++		memcpy(stack_order[stack_count], uuids, len);
++		stack_order[stack_count][len] = '\0';
++		stack_count++;
++		uuids = end ? end + 1 : NULL;
++	}
++	report();
+ }
+ 
+ static const struct org_kde_plasma_window_management_listener management_listener = {
+@@ -402,6 +433,7 @@
+ 	management = NULL;
+ 	display = NULL;
+ 	covered = -1;
++	stack_count = 0;
+ }
+ 
+ #endif
